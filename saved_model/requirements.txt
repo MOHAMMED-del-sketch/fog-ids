@@ -14,7 +14,9 @@ pydantic==2.13.4
 sqlalchemy==2.0.51
 psycopg[binary]>=3.2,<4
 
-# الأمان: شهادات HTTPS، تحقق SSO (OIDC/JWT)، عداد الطلبات المشترك
-cryptography==49.0.0
-pyjwt[crypto]==2.13.0
-redis>=5,<7
+# الأمان: شهادات HTTPS، تحقق SSO (OIDC/JWT)، تشفير الحقول، عداد الطلبات المشترك
+# pip-audit لقى 15 ثغرة بـ pyjwt 2.13 و 1 بـ cryptography 49، فرفعناهم. الثغرة الوحيدة بدون إصلاح
+# (GHSA-gvp8-978c-rx2q) تصير بس مع verify_signature=False وإعادة استخدام نفس options، والكود ما يسوي هذا.
+cryptography==50.0.0
+pyjwt[crypto]==2.15.0
+redis==6.4.0

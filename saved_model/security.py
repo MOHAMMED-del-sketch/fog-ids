@@ -2,30 +2,35 @@
 """
 حماية الـ API نفسه (مو الموديل).
 
-من وجهة نظر الهكر، اي endpoint مفتوح بدون حدود ممكن:
-  - يتجرب عليه آلاف الصياغات بالدقيقة لحد ما يلگى وحدة تعدّي الـ Guard (brute force للـ prompt)
-  - ينضرب بطلبات ضخمة تستهلك الذاكرة والـ CPU (DoS)
-  - ينفتح داخل iframe بموقع ثاني (clickjacking)
-ومن وجهة نظر الشركة: لازم نعرف منو سوّى شنو (سجل تدقيق)، وكل شخص يشوف ويسوي بس اللي يخصه (صلاحيات).
-
 الصلاحيات (كل وحدة تشمل اللي قبلها):
-  viewer   يشوف الإنذارات والحوادث
-  analyst  يفحص (predict / chat / scan)، يعلّم الإنذار صح او كاذب، يغيّر حالة الحادثة
-  admin    يدير المستخدمين، يشوف سجل التدقيق، يدرّب خط الأساس
+  viewer   يشوف الإنذارات والحوادث، ويبلّغ عن رسالة تصيد
+  analyst  يفحص (predict / chat / scan)، يقترح تصنيف إنذار (يحتاج موافقة)، يغيّر حالة الحادثة
+  admin    يوافق على التصنيفات، يدير المستخدمين، يدرّب خط الأساس، يشوف التدقيق، زر الطوارئ
+           وكل عمليات admin تحتاج تحقق ثنائي (MFA) افتراضياً: FOG_REQUIRE_MFA=0 يلغيه (مو منصوح)
+
+الرفض الافتراضي (fail-closed): اذا ماكو اي مستخدم، السيرفر ما ينفتح للكل. يطبع بالـ console توكن تأسيس
+لمرة وحدة ينتهي بعد 15 دقيقة، ويصلح بس لإنشاء أول admin:
+  curl -X POST /users -H "X-API-Key: <bootstrap>" -d '{"name": "admin", "role": "admin"}'
+او من سطر الأوامر على السيرفر: python manage.py create-user admin admin
+وضع التطوير المفتوح يحتاج طلب صريح: FOG_DEV_MODE=1 (ممنوع بالإنتاج).
 
 طرق الدخول:
-  1) مفتاح لكل مستخدم:  python manage.py create-user ahmed analyst  -> هيدر X-API-Key او Authorization: Bearer
-  2) SSO عبر OIDC (Azure AD / Okta / Keycloak / Google): يقبل JWT موقّع من مزود الهوية
-       FOG_OIDC_ISSUER, FOG_OIDC_AUDIENCE, FOG_OIDC_JWKS_URL, FOG_OIDC_ROLE_CLAIM (الافتراضي fog_role)
-  3) FOG_API_KEY (القديم): مفتاح واحد بصلاحية admin، باقي للتوافق
-اذا ماكو اي طريقة مضبوطة، الـ API يشتغل مفتوح (وضع التطوير) وينبّه بالـ log. FOG_REQUIRE_AUTH=1 يمنع هذا.
+  1) مفتاح API لكل مستخدم (X-API-Key او Authorization: Bearer). ينتهي بعد FOG_KEY_TTL_DAYS (90 يوم).
+  2) توكن قصير (15 دقيقة): POST /auth/token بالمفتاح + كود TOTP. هذا الوحيد اللي يفتح عمليات admin.
+  3) SSO عبر OIDC (Azure AD / Okta / Keycloak): FOG_OIDC_ISSUER, FOG_OIDC_AUDIENCE, FOG_OIDC_JWKS_URL,
+     FOG_OIDC_ROLE_CLAIM. يعتبر MFA اذا مزود الهوية حط "mfa" بـ amr.
+  4) FOG_API_KEY (القديم): مفتاح واحد بدون MFA، فما يفتح عمليات admin الا اذا FOG_REQUIRE_MFA=0.
+زر الطوارئ: POST /keys/revoke-all او python manage.py revoke-all، يبطل كل المفاتيح والتوكنات.
 
 باقي الإعدادات:
-  FOG_RATE_LIMIT  طلبات POST بالدقيقة لكل مستخدم/IP (الافتراضي 60، و 0 يلغي الحد؛ مثلاً وقت فحص garak)
-  FOG_REDIS_URL   لو انضبط، عداد الطلبات ينحفظ بـ Redis فيشتغل صح على اكثر من سيرفر ويبقى بعد إعادة التشغيل
+  FOG_RATE_LIMIT  طلبات POST بالدقيقة لكل مستخدم/IP (الافتراضي 60، و 0 يلغي الحد)
+  FOG_REDIS_URL   عداد الطلبات بـ Redis: يشتغل صح على اكثر من سيرفر ويبقى بعد إعادة التشغيل
 """
 import hmac
 import os
+import queue
+import secrets
+import threading
 import time
 from collections import defaultdict, deque
 
@@ -33,17 +38,21 @@ from fastapi import HTTPException, Request
 from fastapi.responses import JSONResponse
 from starlette.concurrency import run_in_threadpool
 
+import fog_crypto
 import storage
 
 API_KEY = os.getenv("FOG_API_KEY", "")
 RATE_LIMIT = int(os.getenv("FOG_RATE_LIMIT", "60"))
-REQUIRE_AUTH = os.getenv("FOG_REQUIRE_AUTH", "") == "1"
+DEV_MODE = os.getenv("FOG_DEV_MODE", "") == "1"
+REQUIRE_MFA = os.getenv("FOG_REQUIRE_MFA", "1") != "0"
+BOOTSTRAP_TTL_SECONDS = 15 * 60
+MFA_MAX_FAILURES, MFA_LOCK_SECONDS = 5, 15 * 60
 MAX_BODY_BYTES = 512 * 1024
 WINDOW_SECONDS = 60
 ROLE_RANK = {"viewer": 1, "analyst": 2, "admin": 3}
 OIDC = {k: os.getenv(f"FOG_OIDC_{k.upper()}", "") for k in ("issuer", "audience", "jwks_url")}
 OIDC_ROLE_CLAIM = os.getenv("FOG_OIDC_ROLE_CLAIM", "fog_role")
-UNAUDITED = {"/", "/ui", "/favicon.ico"}
+UNAUDITED = {"/", "/ui", "/soc", "/favicon.ico", "/metrics"}
 
 SECURITY_HEADERS = {
     "X-Content-Type-Options": "nosniff",
@@ -77,33 +86,79 @@ class MemoryLimiter:
 
 
 class RedisLimiter:
-    """عداد مشترك بين كل السيرفرات (fixed window بـ INCR + EXPIRE)."""
+    """عداد مشترك بين كل السيرفرات: sliding window بـ sorted set (بدون قفزة الضعف عند حدود الدقيقة)."""
 
-    def __init__(self, url, limit, window=WINDOW_SECONDS):
-        import redis
-        self.client = redis.Redis.from_url(url)
-        self.limit, self.window = limit, window
+    def __init__(self, client, limit, window=WINDOW_SECONDS):
+        self.client, self.limit, self.window = client, limit, window
 
     def allow(self, who):
-        key = f"fog:rate:{who}:{int(time.time() // self.window)}"
-        count = self.client.incr(key)
-        if count == 1:
-            self.client.expire(key, self.window * 2)
-        return count <= self.limit
+        key, now = f"fog:rate:{who}", time.time()
+        pipe = self.client.pipeline()
+        pipe.zremrangebyscore(key, 0, now - self.window)
+        pipe.zcard(key)
+        _, count = pipe.execute()
+        if count >= self.limit:
+            return False
+        pipe = self.client.pipeline()
+        pipe.zadd(key, {f"{now}:{secrets.token_hex(4)}": now})
+        pipe.expire(key, self.window * 2)
+        pipe.execute()
+        return True
+
+
+def redis_client():
+    url = os.getenv("FOG_REDIS_URL", "")
+    if not url:
+        return None
+    try:
+        import redis
+        client = redis.Redis.from_url(url)
+        client.ping()
+        return client
+    except Exception as error:
+        print(f"WARNING: Redis unavailable ({error}), falling back to in-memory state.", flush=True)
+        return None
 
 
 def make_limiter(limit):
     if limit <= 0:
         return None
-    url = os.getenv("FOG_REDIS_URL", "")
-    if url:
-        try:
-            limiter = RedisLimiter(url, limit)
-            limiter.client.ping()
-            return limiter
-        except Exception as error:
-            print(f"WARNING: Redis unavailable ({error}), rate limit falls back to memory.", flush=True)
-    return MemoryLimiter(limit)
+    client = redis_client()
+    return RedisLimiter(client, limit) if client else MemoryLimiter(limit)
+
+
+# ========== التحقق الثنائي: قفل بعد محاولات فاشلة ==========
+_mfa_failures = defaultdict(deque)
+
+
+def mfa_locked(name):
+    q = _mfa_failures[name]
+    while q and time.time() - q[0] > MFA_LOCK_SECONDS:
+        q.popleft()
+    return len(q) >= MFA_MAX_FAILURES
+
+
+def mfa_failed(name):
+    _mfa_failures[name].append(time.time())
+
+
+# ========== توكن التأسيس (مرة وحدة) ==========
+_bootstrap = {"token": None, "expires": 0.0}
+
+
+def new_bootstrap_token():
+    _bootstrap["token"] = "boot_" + secrets.token_urlsafe(24)
+    _bootstrap["expires"] = time.time() + BOOTSTRAP_TTL_SECONDS
+    return _bootstrap["token"]
+
+
+def _bootstrap_valid(key, store):
+    return bool(_bootstrap["token"] and key and time.time() < _bootstrap["expires"]
+                and hmac.compare_digest(key, _bootstrap["token"]) and not store.has_users())
+
+
+def consume_bootstrap():
+    _bootstrap["token"] = None
 
 
 # ========== الهوية ==========
@@ -131,10 +186,20 @@ def _oidc_user(token):
     if role not in ROLE_RANK:
         return None
     return {"name": claims.get("preferred_username") or claims.get("email") or claims.get("sub"), "role": role,
-            "via": "oidc"}
+            "via": "oidc", "mfa": "mfa" in (claims.get("amr") or [])}
 
 
-def _credential(request):
+def _fog_token_user(token, store):
+    claims = fog_crypto.read_token(token) if token.count(".") == 2 else None
+    if not claims or claims.get("epoch") != store.security_epoch():
+        return None
+    user = store.get_user(claims["sub"])
+    if not user or not user["active"] or user["role"] != claims["role"]:
+        return None  # المستخدم تعطّل او تغيّرت صلاحيته بعد ما اخذ التوكن
+    return {"name": claims["sub"], "role": claims["role"], "via": "token", "mfa": bool(claims.get("mfa"))}
+
+
+def credential(request):
     key = request.headers.get("x-api-key", "")
     auth = request.headers.get("authorization", "")
     if not key and auth.lower().startswith("bearer "):
@@ -147,33 +212,67 @@ def auth_configured(store):
 
 
 def identify(request):
-    """يرجع المستخدم او None. وضع التطوير (ماكو اي طريقة دخول مضبوطة) يرجع مستخدم مجهول بصلاحية admin."""
     store = storage.get_store()
-    key = _credential(request)
+    key = credential(request)
     # compare_digest حتى ما يقدر يخمّن المفتاح حرف حرف من زمن الرد
     if API_KEY and key and hmac.compare_digest(key, API_KEY):
-        return {"name": "env-admin", "role": "admin", "via": "FOG_API_KEY"}
-    user = store.user_for_key(key) or _oidc_user(key)
+        return {"name": "env-admin", "role": "admin", "via": "FOG_API_KEY", "mfa": False}
+    user = store.user_for_key(key)
+    if user:
+        return {"name": user["name"], "role": user["role"], "via": "api-key", "mfa": False,
+                "mfa_enrolled": user["mfa_enrolled"]}
+    user = (_fog_token_user(key, store) if key else None) or (_oidc_user(key) if key else None)
     if user:
         return user
-    if not REQUIRE_AUTH and not auth_configured(store):
-        return {"name": "anonymous", "role": "admin", "via": "dev-mode"}
+    if _bootstrap_valid(key, store):
+        return {"name": "bootstrap", "role": "admin", "via": "bootstrap", "mfa": True, "bootstrap": True}
+    if DEV_MODE and not auth_configured(store):
+        return {"name": "anonymous", "role": "admin", "via": "dev-mode", "mfa": True}
     return None
 
 
-def require(role):
-    """FastAPI dependency: Depends(require("analyst"))."""
+def require(role, allow_bootstrap=False, need_mfa=None):
+    """FastAPI dependency: Depends(require("analyst")). عمليات admin تحتاج MFA افتراضياً."""
+    need_mfa = (role == "admin" and REQUIRE_MFA) if need_mfa is None else need_mfa
 
     def check(request: Request):
         user = identify(request)
         if user is None:
-            raise HTTPException(status_code=401, detail="Missing or wrong API key / token.")
+            raise HTTPException(status_code=401, detail="Missing, expired or wrong API key / token.")
         request.state.user = user  # قبل فحص الصلاحية، حتى محاولة الوصول المرفوضة تنسجل باسم صاحبها
+        if user.get("bootstrap") and not allow_bootstrap:
+            raise HTTPException(status_code=403, detail="The bootstrap token can only create the first admin.")
         if ROLE_RANK[user["role"]] < ROLE_RANK[role]:
             raise HTTPException(status_code=403, detail=f"This action needs the '{role}' role.")
+        if need_mfa and not user.get("mfa"):
+            raise HTTPException(status_code=403, detail="This action needs MFA: get a short token from /auth/token "
+                                                        "with your API key and authenticator code.")
         return user
 
     return check
+
+
+# ========== سجل التدقيق خارج مسار الطلب ==========
+_audit_queue = queue.Queue(maxsize=10000)
+
+
+def _audit_worker():
+    while True:
+        item = _audit_queue.get()
+        try:
+            storage.get_store().audit(*item)
+        except Exception as error:  # فشل السجل ما يوقف الخدمة، بس ينطبع
+            print(f"WARNING: audit log write failed: {error}", flush=True)
+        finally:
+            _audit_queue.task_done()
+
+
+threading.Thread(target=_audit_worker, daemon=True, name="fog-audit").start()
+
+
+def flush_audit():
+    """ينتظر لحد ما كل سطور التدقيق تنكتب (للاختبارات وعند الإطفاء)."""
+    _audit_queue.join()
 
 
 # ========== الـ middleware ==========
@@ -195,7 +294,8 @@ def install(app):
             if length > MAX_BODY_BYTES:
                 return reject(413, "Request body is too large.")
             # العداد على المفتاح لو موجود (حتى مستخدمين ورا نفس الـ NAT ما يأثرون على بعض) وإلا على الـ IP
-            who = storage.hash_key(_credential(request))[:16] if _credential(request) else ip
+            cred = credential(request)
+            who = storage.hash_key(cred)[:16] if cred else ip
             if limiter and not await run_in_threadpool(limiter.allow, who):
                 return reject(429, "Too many requests, try again in a minute.")
         response = await call_next(request)
@@ -206,17 +306,18 @@ def install(app):
         if request.url.path not in UNAUDITED:
             user = getattr(request.state, "user", None) or {}
             try:
-                await run_in_threadpool(storage.get_store().audit, user.get("name"), user.get("role"),
-                                        request.method, request.url.path, response.status_code, ip,
-                                        (time.perf_counter() - t0) * 1000)
-            except Exception as error:  # فشل السجل ما يوقف الخدمة، بس ينطبع
-                print(f"WARNING: audit log write failed: {error}", flush=True)
+                _audit_queue.put_nowait((user.get("name"), user.get("role"), request.method, request.url.path,
+                                         response.status_code, ip, (time.perf_counter() - t0) * 1000, time.time()))
+            except queue.Full:
+                print("WARNING: audit queue full - audit line dropped", flush=True)
         return response
 
-    if not auth_configured(storage.get_store()):
-        msg = "no users, FOG_API_KEY or OIDC configured"
-        if REQUIRE_AUTH:
-            print(f"WARNING: {msg} and FOG_REQUIRE_AUTH=1 - every protected request will be rejected.", flush=True)
-        else:
-            print(f"WARNING: {msg} - DEV MODE, the API is open. Create a user: python manage.py create-user NAME admin",
-                  flush=True)
+    store = storage.get_store()
+    if DEV_MODE and not auth_configured(store):
+        print("WARNING: FOG_DEV_MODE=1 and no users - the API is OPEN. Never use this in production.", flush=True)
+    elif not auth_configured(store):
+        token = _bootstrap["token"] if _bootstrap["token"] and time.time() < _bootstrap["expires"] \
+            else new_bootstrap_token()
+        print("=" * 72 + "\nNo users yet - every request is rejected until you create an admin.\n"
+              f"One-time bootstrap token (valid 15 minutes, only for POST /users):\n  {token}\n"
+              "or on this server:  python manage.py create-user admin admin\n" + "=" * 72, flush=True)

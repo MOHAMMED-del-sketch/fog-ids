@@ -1,3 +1,4 @@
 -r saved_model/requirements.txt
 pytest==9.0.3
 httpx==0.28.1
+fakeredis==2.32.1

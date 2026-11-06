@@ -1,51 +1,58 @@
 # تشغيل كل النظام بأمر واحد:
-#   1) انسخ .env.example الى .env وغيّر كلمات السر
+#   1) انسخ .env.example الى .env وعبّي القيم (كلمة سر Postgres، مفاتيح التشفير، الدومين)
 #   2) docker compose up -d --build
 #   3) docker compose exec api python manage.py create-user admin admin
-# الواجهة: http://localhost:8000/ui   · كشف التصيد: http://localhost:8001/docs
+#      docker compose exec api python manage.py enroll-mfa admin
+# كل شي يمر عبر Caddy (HTTPS): https://<FOG_DOMAIN>/soc · /ui · /docs   وكشف التصيد: /phishing/...
+# الخدمات الداخلية (API، Postgres، Redis، Ollama) ما مفتوحة برة الشبكة الداخلية.
+x-fog: &fog
+  build: .
+  env_file: .env
+  volumes: ["fog-data:/data", "./saved_model/threat_intel:/app/threat_intel"]
+  depends_on:
+    postgres: {condition: service_healthy}
+    redis: {condition: service_healthy}
+  restart: unless-stopped
+
+x-fog-env: &fog-env
+  FOG_DATABASE_URL: postgresql+psycopg://fog:${POSTGRES_PASSWORD}@postgres:5432/fog
+  FOG_REDIS_URL: redis://redis:6379/0
+  OLLAMA_BASE_URL: http://ollama:11434
+  FOG_ALERT_LOG: /data/alerts.jsonl          # ECS JSON lines: وجّه Filebeat / Splunk forwarder عليه
+  FOG_AUDIT_LOG: /data/audit.jsonl
+  FOG_BASELINE_PATH: /data/network_baseline.pkl
+  FOG_SECRETS_DIR: /data/secrets
+  FOG_TRUSTED_PROXIES: "*"                   # Caddy قدامه: ناخذ IP المستخدم الحقيقي من X-Forwarded-For
+
 services:
   api:
-    build: .
+    <<: *fog
     command: ["python", "run_server.py", "api"]
-    ports: ["8000:8000"]
-    env_file: .env
     environment:
-      FOG_DATABASE_URL: postgresql+psycopg://fog:${POSTGRES_PASSWORD}@postgres:5432/fog
-      FOG_REDIS_URL: redis://redis:6379/0
-      OLLAMA_BASE_URL: http://ollama:11434
-      FOG_ALERT_LOG: /data/alerts.jsonl          # ECS JSON lines: وجّه Filebeat / Splunk forwarder عليه
-      FOG_BASELINE_PATH: /data/network_baseline.pkl
-      FOG_REQUIRE_AUTH: "1"
-    volumes: ["fog-data:/data", "./saved_model/threat_intel:/app/threat_intel"]
-    depends_on:
-      postgres: {condition: service_healthy}
-      redis: {condition: service_started}
-    restart: unless-stopped
+      <<: *fog-env
 
   phishing:
-    build: .
+    <<: *fog
     command: ["python", "run_server.py", "phishing"]
-    ports: ["8001:8001"]
-    env_file: .env
     environment:
+      <<: *fog-env
       FOG_PORT: "8001"
-      FOG_DATABASE_URL: postgresql+psycopg://fog:${POSTGRES_PASSWORD}@postgres:5432/fog
-      FOG_REDIS_URL: redis://redis:6379/0
-      OLLAMA_BASE_URL: http://ollama:11434
-      FOG_ALERT_LOG: /data/alerts.jsonl
-      FOG_REQUIRE_AUTH: "1"
-    volumes: ["fog-data:/data", "./saved_model/threat_intel:/app/threat_intel"]
-    depends_on:
-      postgres: {condition: service_healthy}
-      redis: {condition: service_started}
+
+  caddy:
+    image: caddy:2.8.4-alpine
+    ports: ["80:80", "443:443"]
+    environment:
+      FOG_DOMAIN: ${FOG_DOMAIN:-localhost}
+    volumes: ["./Caddyfile:/etc/caddy/Caddyfile:ro", "caddy-data:/data"]
+    depends_on: [api, phishing]
     restart: unless-stopped
 
   postgres:
-    image: postgres:17-alpine
+    image: postgres:17.2-alpine
     environment:
       POSTGRES_USER: fog
       POSTGRES_DB: fog
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
     volumes: ["pg-data:/var/lib/postgresql/data"]
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U fog"]
@@ -54,24 +61,43 @@ services:
     restart: unless-stopped
 
   redis:
-    image: redis:7-alpine
-    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    image: redis:7.4.1-alpine
+    # AOF: حالة مراقب السلوك وحد الطلبات تبقى بعد إعادة التشغيل
+    command: ["redis-server", "--appendonly", "yes", "--appendfsync", "everysec"]
+    volumes: ["redis-data:/data"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      retries: 10
     restart: unless-stopped
 
   ollama:
-    image: ollama/ollama:latest
+    image: ollama/ollama:0.5.4
     volumes: ["ollama-models:/root/.ollama"]
     restart: unless-stopped
 
   # يحمّل موديلات Ollama مرة وحدة (llama3.2 للمحادثة، bge-m3 لمصنّف المعنى)
   ollama-pull:
-    image: ollama/ollama:latest
+    image: ollama/ollama:0.5.4
     environment: {OLLAMA_HOST: "http://ollama:11434"}
     entrypoint: ["sh", "-c", "sleep 5 && ollama pull llama3.2 && ollama pull bge-m3"]
     depends_on: [ollama]
     restart: "no"
 
+  # جامع Zeek (اختياري): docker compose --profile zeek up -d
+  # يحتاج مجلد سجلات Zeek ومفتاح analyst مخصص بـ FOG_COLLECTOR_KEY بالـ .env
+  zeek-collector:
+    build: .
+    profiles: ["zeek"]
+    command: ["python", "zeek_collector.py", "/zeek/conn.log", "--url", "http://api:8000"]
+    env_file: .env
+    volumes: ["${ZEEK_LOG_DIR:-./zeek-logs}:/zeek:ro"]
+    depends_on: [api]
+    restart: unless-stopped
+
 volumes:
   fog-data:
   pg-data:
+  redis-data:
+  caddy-data:
   ollama-models:

@@ -1,6 +1,9 @@
-# كل push او pull request: تنصيب المكتبات وتشغيل كل الاختبارات.
-# اختبارات مصنّف المعنى تحتاج Ollama فتتخطى هنا (القواعد تنفحص كاملة)، وتنفحص محلياً.
-name: tests
+# كل push او pull request:
+#   test      المكتبات + كل الاختبارات (اختبارات مصنّف المعنى تتخطى بدون Ollama؛ القواعد تنفحص كاملة)
+#   security  SAST (bandit) على الكود + فحص المكتبات من ثغرات معروفة (pip-audit)
+#   stack     يبني Docker ويشغّل النظام كامل (API + Postgres + Redis + Caddy) ويتأكد إنه يرفض بدون مفتاح
+#             ويقبل بمفتاح، وإن سلسلة التدقيق سليمة على PostgreSQL
+name: ci
 
 on:
   push:
@@ -26,8 +29,47 @@ jobs:
         env:
           PYTHONIOENCODING: utf-8
 
-  docker:
+  security:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - run: docker build -t fog-ids .
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: pip install bandit==1.9.4 pip-audit==2.7.3
+      # B101: assert بالاختبارات · B608: الـ SQL كله عبر SQLAlchemy (بدون نصوص مركّبة من المستخدم)
+      - run: bandit -r saved_model -x saved_model/tests -ll -s B101,B608
+      - run: pip-audit -r saved_model/requirements.txt
+
+  stack:
+    runs-on: ubuntu-latest
+    needs: test
+    steps:
+      - uses: actions/checkout@v4
+      - name: configure
+        run: |
+          {
+            echo "POSTGRES_PASSWORD=$(openssl rand -hex 16)"
+            echo "FOG_DATA_KEY=$(openssl rand -base64 32)"
+            echo "FOG_JWT_KEY=$(openssl rand -base64 32)"
+            echo "FOG_DOMAIN=localhost"
+          } > .env
+      - run: docker compose up -d --build api postgres redis caddy
+      - name: wait for the API
+        run: |
+          for i in $(seq 1 60); do
+            curl -sk https://localhost/ && break
+            sleep 2
+          done
+      - name: rejects anonymous requests (fail-closed)
+        run: test "$(curl -sk -o /dev/null -w '%{http_code}' https://localhost/whoami)" = "401"
+      - name: accepts a real user
+        run: |
+          KEY=$(docker compose exec -T api python manage.py create-user ci analyst | grep -o 'fog_[A-Za-z0-9_-]*')
+          curl -skf https://localhost/whoami -H "X-API-Key: $KEY"
+          curl -skf https://localhost/predict -H "X-API-Key: $KEY" -H 'Content-Type: application/json' \
+            -d '{"dst_port":53,"proto":"udp","service":"dns","conn_state":"SF","src_pkts":1,"dst_pkts":1}'
+      - name: audit chain on PostgreSQL
+        run: docker compose exec -T api python manage.py verify-audit | grep "'ok': True"
+      - if: failure()
+        run: docker compose logs --tail 200

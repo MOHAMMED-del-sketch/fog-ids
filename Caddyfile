@@ -1,0 +1,15 @@
+# Caddy: HTTPS تلقائي. مع دومين حقيقي (FOG_DOMAIN=ids.company.com) ياخذ شهادة Let's Encrypt ويجددها لحاله.
+# بدون دومين (localhost) يسوي شهادة داخلية للتجربة.
+{$FOG_DOMAIN:localhost} {
+	encode gzip
+	handle_path /phishing/* {
+		reverse_proxy phishing:8001
+	}
+	handle {
+		reverse_proxy api:8000
+	}
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		-Server
+	}
+}

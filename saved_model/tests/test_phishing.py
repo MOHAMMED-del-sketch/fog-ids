@@ -96,8 +96,24 @@ def test_empty_email_rejected():
     assert client.post("/predict", json={"subject": "", "body": "  "}).status_code == 400
 
 
-def test_user_report_is_stored(fresh_store):
+def test_user_report_waits_for_review(fresh_store):
     key = fresh_store.add_user("employee", "viewer")
     r = client.post("/report", json={"subject": "جائزة", "body": "ربحت ايفون ادخل بياناتك"}, headers={"X-API-Key": key})
-    assert r.status_code == 200
-    assert fresh_store.list_reports()[0]["reporter"] == "employee"
+    assert r.status_code == 200 and r.json()["status"] == "pending_review"
+    assert fresh_store.list_reports() == []  # يدخل التدريب بس بعد موافقة admin ثاني
+    label = fresh_store.list_labels()[0]
+    assert label["proposed_by"] == "employee" and label["payload"]["reporter"] == "employee"
+
+
+# حد معروف: دومين حقيقي يختلف بحرف واحد عن علامة (sedex.com و fedex) ينحسب انتحال، لأن هذا بالضبط شكل الانتحال
+@pytest.mark.parametrize("domain", ["applebees.com", "amazonia.org", "dropboxer.net", "chasedream.com",
+                                    "adobecards.com"])
+def test_words_containing_a_brand_are_not_lookalikes(domain):
+    assert ea.lookalike(domain) is None
+
+
+@pytest.mark.parametrize("domain, brand", [("apple-support-login.com", "apple"), ("binanceonline.info", "binance"),
+                                           ("ogogle.com", "google"), ("alajhibank.com.sa", "alrajhi"),
+                                           ("secure-paypal.net", "paypal")])
+def test_combosquatting_and_transpositions(domain, brand):
+    assert ea.lookalike(domain)[0] == brand

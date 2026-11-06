@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
-"""إعداد مشترك: قاعدة بيانات بالذاكرة لكل اختبار، وبدون حد طلبات، وملفات مؤقتة بدل ملفات المشروع."""
+"""إعداد مشترك: قاعدة بيانات بالذاكرة لكل اختبار، بدون حد طلبات، وملفات مؤقتة بدل ملفات المشروع.
+وضع التطوير (FOG_DEV_MODE=1) مفعّل للاختبارات اللي ما تختبر الدخول نفسه؛ اختبارات الأمان تطفيه."""
 import os
 import sys
 import tempfile
@@ -8,10 +9,13 @@ TMP = tempfile.mkdtemp(prefix="fog-tests-")
 os.environ.update({
     "FOG_DATABASE_URL": "sqlite://",
     "FOG_RATE_LIMIT": "0",
+    "FOG_DEV_MODE": "1",
     "FOG_THREAT_INTEL_DIR": os.path.join(TMP, "intel"),
     "FOG_BASELINE_PATH": os.path.join(TMP, "baseline.pkl"),
+    "FOG_SECRETS_DIR": os.path.join(TMP, "secrets"),
+    "FOG_BASELINE_REFIT_HOURS": "0",
     "FOG_API_KEY": "",
-    "FOG_REQUIRE_AUTH": "",
+    "FOG_REDIS_URL": "",
     "GUARD_SECRETS": "",
     "PYTHONIOENCODING": "utf-8",
 })
@@ -23,15 +27,39 @@ sys.path[:0] = [ROOT, os.path.join(ROOT, "phishing_layer")]
 
 import pytest  # noqa: E402
 
+import fog_crypto  # noqa: E402
+import security  # noqa: E402
 import storage  # noqa: E402
 
 
 @pytest.fixture(autouse=True)
 def fresh_store(tmp_path):
-    store = storage.Store("sqlite://", alert_log=str(tmp_path / "alerts.jsonl"))
+    security.flush_audit()  # سطور تدقيق من الاختبار السابق ما تنكتب بقاعدة هذا الاختبار
+    # ملف مو ذاكرة: قاعدة الذاكرة تشارك اتصال واحد بين كل الـ threads، فكاتب التدقيق (thread ثاني) يتداخل مع
+    # معاملات الطلب ويضيع بياناته. الملف = اتصال لكل thread، مثل السيرفر الحقيقي
+    store = storage.Store("sqlite:///" + str(tmp_path / "fog.db").replace("\\", "/"),
+                          alert_log=str(tmp_path / "alerts.jsonl"), audit_log_path=str(tmp_path / "audit.jsonl"))
     storage.set_store(store)
+    security._mfa_failures.clear()
     yield store
+    security.flush_audit()
     storage.set_store(None)
+
+
+@pytest.fixture
+def secure(monkeypatch):
+    """بدون وضع التطوير: مثل الإنتاج."""
+    monkeypatch.setattr(security, "DEV_MODE", False)
+
+
+def mfa_token(client, store, name, role="admin"):
+    """مستخدم بـ MFA مسجل، ويرجع هيدر بتوكن قصير فيه mfa=true (اللي تحتاجه عمليات admin)."""
+    key = store.add_user(name, role)
+    secret = fog_crypto.new_totp_secret()
+    store.set_totp(name, secret)
+    r = client.post("/auth/token", json={"code": fog_crypto.totp(secret)}, headers={"X-API-Key": key})
+    assert r.status_code == 200, (r.status_code, r.text)
+    return {"Authorization": f"Bearer {r.json()['token']}"}
 
 
 def ollama_available():

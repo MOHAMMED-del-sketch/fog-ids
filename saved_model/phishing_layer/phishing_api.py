@@ -13,6 +13,7 @@ from ollama_client import OLLAMA_MODEL, ask_ollama  # noqa: E402
 from text_utils import clean_text, is_arabic  # noqa: E402
 import email_analysis  # noqa: E402
 
+import management  # noqa: E402
 import security  # noqa: E402
 import storage  # noqa: E402
 from management import router as management_router  # noqa: E402
@@ -93,11 +94,33 @@ def predict(data: EmailData, user=Depends(require("analyst"))):
     return result
 
 
+def check_phishing_label(payload):
+    """فحص آلي قبل المراجعة: "سليم" لإيميل بيه أدلة تصيد قوية = محاولة تسميم محتملة، فيترفض."""
+    p_text, _ = text_probability(payload.get("subject", ""), payload["body"])
+    analysis = email_analysis.analyze(payload.get("subject", ""), payload["body"], payload.get("sender", ""),
+                                      intel=INTEL)
+    reasons, warnings = [], []
+    if payload["label"] == "legit":
+        if (p_text or 0) >= 0.9:
+            reasons.append(f"the text model is {p_text * 100:.0f}% sure this is phishing")
+        if analysis["score"] >= 0.5:
+            reasons.append("strong phishing indicators: " + ", ".join(i["indicator"] for i in analysis["indicators"]))
+    elif (p_text or 0) < 0.05 and not analysis["indicators"]:
+        warnings.append("nothing in this email looks like phishing - double check before approving")
+    return {"block": bool(reasons), "reasons": reasons, "warnings": warnings,
+            "text_probability": round(p_text or 0, 4), "indicator_score": analysis["score"]}
+
+
+management.AUTO_CHECKS["phishing_label"] = check_phishing_label
+
+
 @app.post("/report")
 def report(data: Report, user=Depends(require("viewer"))):
-    """زر "بلّغ عن رسالة" للموظفين: كل بلاغ يصير بيانات تدريب (خصوصاً العربي اللي بياناته قليلة)."""
-    report_id = storage.get_store().add_report(user["name"], data.subject, data.body, data.label)
-    return {"report_id": report_id, "thanks": "شكراً، البلاغ راح يدخل بالتدريب الجاي"}
+    """زر "بلّغ عن رسالة" للموظفين. البلاغ ينتظر موافقة admin (أربع عيون) قبل ما يدخل التدريب،
+    حتى ما يقدر حساب واحد يسمّم الموديل ببلاغات مزورة."""
+    result = management.propose("phishing_label", None, {"subject": data.subject, "body": data.body,
+                                                         "label": data.label, "reporter": user["name"]}, user)
+    return {**result, "thanks": "شكراً، البلاغ راح يدخل بالتدريب بعد المراجعة"}
 
 
 @app.get("/reports")

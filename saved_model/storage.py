@@ -1,16 +1,17 @@
 # -*- coding: utf-8 -*-
 """
-قاعدة البيانات: المستخدمين، سجل التدقيق، الإنذارات، الحوادث، عينات خط الأساس، وبلاغات التصيد.
+قاعدة البيانات: المستخدمين، سجل التدقيق، الإنذارات، الحوادث، عينات خط الأساس، بلاغات التصيد، وطلبات الموافقة.
 
-قبل: كل شي بالذاكرة، فإذا طفى السيرفر تضيع الإنذارات وما نعرف منو سوّى شنو.
-هسه: SQLite افتراضياً (ملف fog.db بدون تنصيب اي شي)، و PostgreSQL للإنتاج بنفس الكود:
+SQLite افتراضياً (ملف fog.db) و PostgreSQL للإنتاج بنفس الكود:
   set FOG_DATABASE_URL=postgresql+psycopg://user:pass@host:5432/fog
 
-الإنذارات تتجمع بحوادث (incidents): 500 إنذار من نفس الجهاز خلال نص ساعة = حادثة وحدة،
-حتى المحلل يشوف 1 بدل 500 (اكبر سبب لتعب فرق الأمن من أنظمة IDS هو كثرة الإنذارات).
-
-ولو انضبط FOG_ALERT_LOG، كل إنذار ينكتب كسطر JSON بصيغة ECS (Elastic Common Schema)
-اللي يفهمها Elastic / Splunk / Sentinel / QRadar مباشرة عبر Filebeat او اي log shipper.
+الحماية:
+  - الحقول الحساسة (نص الإيميل، رسالة المحادثة، تفاصيل الإنذار، سر MFA) مشفرة بـ AES-256-GCM (fog_crypto.py)
+  - سجل التدقيق سلسلة hash: كل سطر يحمل hash السطر اللي قبله، فاي تعديل او حذف بالنص ينكشف بـ verify_audit().
+    وقاعدة البيانات نفسها ترفض UPDATE و DELETE على الجدول (triggers)، حتى لو أحد دخل عليها مباشرة.
+  - مدة الاحتفاظ: purge() يمسح محتوى الإيميلات والرسائل بعد FOG_RETENTION_DAYS (الافتراضي 90 يوم).
+  - تجميع الإنذارات بحوادث: 500 إنذار من نفس الجهاز خلال نص ساعة = حادثة وحدة.
+  - FOG_ALERT_LOG و FOG_AUDIT_LOG: نسخة فورية بصيغة JSON lines (ECS) لـ SIEM خارجي معزول.
 """
 import datetime
 import hashlib
@@ -20,9 +21,11 @@ import secrets
 import threading
 import time
 
-from sqlalchemy import (Boolean, Column, Float, Integer, MetaData, String, Table, Text, create_engine, desc,
-                        func, insert, select, update)
+from sqlalchemy import (Boolean, Column, Float, Integer, MetaData, String, Table, Text, create_engine, delete, desc,
+                        func, insert, inspect, select, text, update)
 from sqlalchemy.pool import StaticPool
+
+import fog_crypto
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_URL = "sqlite:///" + os.path.join(HERE, "fog.db").replace("\\", "/")
@@ -30,6 +33,10 @@ INCIDENT_WINDOW_SECONDS = 1800
 SEVERITY_RANK = {"none": 0, "low": 1, "medium": 2, "high": 3}
 ROLES = ("viewer", "analyst", "admin")
 MAX_TEXT = 5000  # نص الإيميل اللي ينحفظ مع الإنذار (للتدريب لاحقاً)، مو اكثر
+KEY_TTL_DAYS = float(os.getenv("FOG_KEY_TTL_DAYS", "90"))
+RETENTION_DAYS = float(os.getenv("FOG_RETENTION_DAYS", "90"))
+SENSITIVE_DETAIL = ("body", "subject", "message", "verdict", "connection")
+GENESIS = "0" * 64
 
 metadata = MetaData()
 users = Table(
@@ -40,6 +47,13 @@ users = Table(
     Column("key_hash", String(64), unique=True, nullable=False),
     Column("active", Boolean, nullable=False, default=True),
     Column("created", Float, nullable=False),
+    Column("expires", Float),  # المفتاح ينتهي بعد FOG_KEY_TTL_DAYS
+    Column("totp_secret", Text),  # مشفر
+)
+settings = Table(
+    "settings", metadata,
+    Column("key", String(100), primary_key=True),
+    Column("value", Text),
 )
 audit_log = Table(
     "audit_log", metadata,
@@ -52,6 +66,8 @@ audit_log = Table(
     Column("status", Integer),
     Column("ip", String(64)),
     Column("ms", Float),
+    Column("prev_hash", String(64)),
+    Column("hash", String(64)),
 )
 incidents = Table(
     "incidents", metadata,
@@ -73,26 +89,40 @@ alerts = Table(
     Column("kind", String(100), nullable=False),
     Column("severity", String(10), nullable=False),
     Column("entity", String(200)),
-    Column("detail", Text),
+    Column("detail", Text),  # مشفر
     Column("incident_id", Integer, index=True),
-    Column("feedback", String(20)),  # true_positive / false_positive
+    Column("feedback", String(20)),  # true_positive / false_positive (بعد الموافقة)
     Column("feedback_by", String(100)),
 )
 baseline_samples = Table(
     "baseline_samples", metadata,
     Column("id", Integer, primary_key=True),
-    Column("ts", Float, nullable=False),
+    Column("ts", Float, nullable=False, index=True),
     Column("origin", String(20), nullable=False),  # learning / feedback
     Column("connection", Text, nullable=False),
 )
 phishing_reports = Table(
     "phishing_reports", metadata,
     Column("id", Integer, primary_key=True),
-    Column("ts", Float, nullable=False),
+    Column("ts", Float, nullable=False, index=True),
     Column("reporter", String(100)),
-    Column("subject", Text),
-    Column("body", Text),
+    Column("subject", Text),  # مشفر
+    Column("body", Text),  # مشفر
     Column("label", String(20), nullable=False),  # phishing / legit
+)
+# مبدأ الأربع عيون: اي تصنيف بشري يدخل التدريب يحتاج شخص ثاني يوافق عليه
+pending_labels = Table(
+    "pending_labels", metadata,
+    Column("id", Integer, primary_key=True),
+    Column("ts", Float, nullable=False),
+    Column("kind", String(30), nullable=False),  # network_false_positive / phishing_label
+    Column("alert_id", Integer),
+    Column("payload", Text, nullable=False),  # مشفر: الاتصال او الإيميل والتصنيف
+    Column("proposed_by", String(100), nullable=False),
+    Column("auto_check", Text),  # نتيجة الفحص الآلي قبل المراجعة
+    Column("status", String(20), nullable=False, default="pending"),  # pending / approved / rejected
+    Column("reviewed_by", String(100)),
+    Column("reviewed_ts", Float),
 )
 
 
@@ -105,8 +135,30 @@ def _iso(ts):
     return datetime.datetime.fromtimestamp(ts, datetime.timezone.utc).isoformat()
 
 
+def _audit_hash(prev, ts, user, role, method, path, status, ip, ms):
+    line = json.dumps([prev, round(ts, 6), user, role, method, path, status, ip, ms], ensure_ascii=False)
+    return hashlib.sha256(line.encode("utf-8")).hexdigest()
+
+
+APPEND_ONLY = {
+    "sqlite": [
+        "CREATE TRIGGER IF NOT EXISTS audit_no_update BEFORE UPDATE ON audit_log "
+        "BEGIN SELECT RAISE(ABORT, 'audit_log is append-only'); END",
+        "CREATE TRIGGER IF NOT EXISTS audit_no_delete BEFORE DELETE ON audit_log "
+        "BEGIN SELECT RAISE(ABORT, 'audit_log is append-only'); END",
+    ],
+    "postgresql": [
+        "CREATE OR REPLACE FUNCTION fog_audit_append_only() RETURNS trigger AS $$ "
+        "BEGIN RAISE EXCEPTION 'audit_log is append-only'; END; $$ LANGUAGE plpgsql",
+        "DROP TRIGGER IF EXISTS audit_append_only ON audit_log",
+        "CREATE TRIGGER audit_append_only BEFORE UPDATE OR DELETE ON audit_log "
+        "FOR EACH ROW EXECUTE FUNCTION fog_audit_append_only()",
+    ],
+}
+
+
 class Store:
-    def __init__(self, url=None, alert_log=None):
+    def __init__(self, url=None, alert_log=None, audit_log_path=None):
         url = url or os.getenv("FOG_DATABASE_URL", DEFAULT_URL)
         kwargs = {}
         if url.startswith("sqlite"):
@@ -115,26 +167,82 @@ class Store:
                 kwargs["poolclass"] = StaticPool  # قاعدة بالذاكرة للاختبارات
         self.engine = create_engine(url, future=True, **kwargs)
         metadata.create_all(self.engine)
+        self._migrate()
         self.alert_log = alert_log if alert_log is not None else os.getenv("FOG_ALERT_LOG", "")
-        self._lock = threading.Lock()  # تجميع الحوادث لازم يكون ذرّي
+        self.audit_log_path = audit_log_path if audit_log_path is not None else os.getenv("FOG_AUDIT_LOG", "")
+        self._lock = threading.Lock()  # تجميع الحوادث وسلسلة التدقيق لازم يكونن ذرّيات
+
+    def _migrate(self):
+        """قاعدة قديمة (قبل هذي النسخة): نضيف الأعمدة الجديدة، ونفعّل منع التعديل على سجل التدقيق."""
+        insp = inspect(self.engine)
+        with self.engine.begin() as c:
+            for table in (users, audit_log):
+                have = {col["name"] for col in insp.get_columns(table.name)}
+                for col in table.columns:
+                    if col.name not in have:
+                        c.execute(text(f'ALTER TABLE {table.name} ADD COLUMN "{col.name}" '
+                                       f'{col.type.compile(self.engine.dialect)}'))
+            for stmt in APPEND_ONLY.get(self.engine.dialect.name, []):
+                c.execute(text(stmt))
+
+    # ---------- إعدادات عامة ----------
+    def get_setting(self, key, default=None):
+        with self.engine.connect() as c:
+            row = c.execute(select(settings.c.value).where(settings.c.key == key)).first()
+        return row.value if row else default
+
+    def set_setting(self, key, value):
+        with self.engine.begin() as c:
+            if c.execute(update(settings).where(settings.c.key == key).values(value=str(value))).rowcount == 0:
+                c.execute(insert(settings).values(key=key, value=str(value)))
+
+    def security_epoch(self):
+        return int(self.get_setting("security_epoch", "0"))
 
     # ---------- المستخدمين ----------
-    def add_user(self, name, role):
+    def add_user(self, name, role, ttl_days=None):
         if role not in ROLES:
             raise ValueError(f"role must be one of {ROLES}")
         key = "fog_" + secrets.token_urlsafe(32)
+        now = time.time()
+        ttl = KEY_TTL_DAYS if ttl_days is None else ttl_days
         with self.engine.begin() as c:
-            c.execute(insert(users).values(name=name, role=role, key_hash=hash_key(key), active=True,
-                                           created=time.time()))
+            c.execute(insert(users).values(name=name, role=role, key_hash=hash_key(key), active=True, created=now,
+                                           expires=now + ttl * 86400 if ttl else None))
         return key  # يظهر مرة وحدة بس، واحنا نخزن الـ hash
+
+    def rotate_key(self, name, ttl_days=None):
+        """مفتاح جديد بدل القديم (القديم يبطل فوراً)."""
+        key = "fog_" + secrets.token_urlsafe(32)
+        ttl = KEY_TTL_DAYS if ttl_days is None else ttl_days
+        with self.engine.begin() as c:
+            ok = c.execute(update(users).where(users.c.name == name).values(
+                key_hash=hash_key(key), expires=time.time() + ttl * 86400 if ttl else None)).rowcount > 0
+        return key if ok else None
 
     def user_for_key(self, key):
         if not key:
             return None
         with self.engine.connect() as c:
-            row = c.execute(select(users.c.name, users.c.role).where(
+            row = c.execute(select(users.c.name, users.c.role, users.c.expires, users.c.totp_secret).where(
                 users.c.key_hash == hash_key(key), users.c.active.is_(True))).first()
-        return dict(row._mapping) if row else None
+        if not row or (row.expires and row.expires < time.time()):
+            return None
+        return {"name": row.name, "role": row.role, "mfa_enrolled": bool(row.totp_secret)}
+
+    def get_user(self, name):
+        with self.engine.connect() as c:
+            row = c.execute(select(users).where(users.c.name == name)).first()
+        if not row:
+            return None
+        d = dict(row._mapping)
+        d["totp_secret"] = fog_crypto.decrypt(d["totp_secret"])
+        return d
+
+    def set_totp(self, name, secret):
+        with self.engine.begin() as c:
+            return c.execute(update(users).where(users.c.name == name).values(
+                totp_secret=fog_crypto.encrypt(secret) if secret else None)).rowcount > 0
 
     def has_users(self):
         with self.engine.connect() as c:
@@ -142,18 +250,58 @@ class Store:
 
     def list_users(self):
         with self.engine.connect() as c:
-            rows = c.execute(select(users.c.name, users.c.role, users.c.active, users.c.created)).all()
-        return [dict(r._mapping) for r in rows]
+            rows = c.execute(select(users.c.name, users.c.role, users.c.active, users.c.created, users.c.expires,
+                                    users.c.totp_secret)).all()
+        return [{"name": r.name, "role": r.role, "active": r.active, "created": r.created, "expires": r.expires,
+                 "mfa": bool(r.totp_secret)} for r in rows]
 
     def set_user_active(self, name, active):
         with self.engine.begin() as c:
             return c.execute(update(users).where(users.c.name == name).values(active=active)).rowcount > 0
 
-    # ---------- سجل التدقيق ----------
-    def audit(self, user, role, method, path, status, ip, ms):
+    def revoke_all_keys(self, except_name=None):
+        """زر الطوارئ: كل المفاتيح تبطل (تتبدل بقيمة عشوائية ما يعرفها احد) وكل التوكنات القصيرة تبطل."""
         with self.engine.begin() as c:
-            c.execute(insert(audit_log).values(ts=time.time(), user=user, role=role, method=method,
-                                               path=path[:300], status=status, ip=ip, ms=round(ms, 1)))
+            names = [r.name for r in c.execute(select(users.c.name)).all() if r.name != except_name]
+            for name in names:
+                c.execute(update(users).where(users.c.name == name).values(
+                    key_hash=hash_key(secrets.token_urlsafe(32))))
+        self.set_setting("security_epoch", self.security_epoch() + 1)
+        return names
+
+    # ---------- سجل التدقيق (سلسلة hash، إضافة فقط) ----------
+    def audit(self, user, role, method, path, status, ip, ms, ts=None):
+        ts = ts or time.time()
+        path, ms = path[:300], round(ms, 1)
+        with self._lock, self.engine.begin() as c:
+            q = select(audit_log.c.hash).order_by(desc(audit_log.c.id)).limit(1)
+            if self.engine.dialect.name == "postgresql":
+                c.execute(text("LOCK TABLE audit_log IN SHARE ROW EXCLUSIVE MODE"))  # سيرفرات متعددة: سلسلة وحدة
+            last = c.execute(q).first()
+            prev = last.hash if last and last.hash else GENESIS
+            digest = _audit_hash(prev, ts, user, role, method, path, status, ip, ms)
+            c.execute(insert(audit_log).values(ts=ts, user=user, role=role, method=method, path=path, status=status,
+                                               ip=ip, ms=ms, prev_hash=prev, hash=digest))
+        if self.audit_log_path:
+            line = json.dumps({"@timestamp": _iso(ts), "event": {"kind": "event", "category": ["web"], "module": "fog_ids",
+                               "outcome": "success" if status < 400 else "failure"}, "user": {"name": user, "roles": [role]},
+                               "http": {"request": {"method": method}, "response": {"status_code": status}},
+                               "url": {"path": path}, "source": {"ip": ip}, "fog": {"hash": digest, "prev_hash": prev}},
+                              ensure_ascii=False)
+            with open(self.audit_log_path, "a", encoding="utf-8") as f:
+                f.write(line + "\n")
+
+    def verify_audit(self):
+        """يعيد حساب السلسلة: يرجع ok او اول سطر انكسرت عنده (تعديل او حذف او إدراج مزوّر)."""
+        prev, n = GENESIS, 0
+        with self.engine.connect() as c:
+            for r in c.execute(select(audit_log).order_by(audit_log.c.id)):
+                n += 1
+                if r.prev_hash != prev or r.hash != _audit_hash(prev, r.ts, r.user, r.role, r.method, r.path, r.status,
+                                                                 r.ip, r.ms):
+                    return {"ok": False, "broken_at_id": r.id, "checked": n}
+                prev = r.hash
+        return {"ok": True, "checked": n, "head": prev}
 
     def list_audit(self, limit=100):
         with self.engine.connect() as c:
@@ -179,7 +327,7 @@ class Store:
                     alert_count=1, status="open")).inserted_primary_key[0]
             alert_id = c.execute(insert(alerts).values(
                 ts=ts, source=source, kind=kind, severity=severity, entity=entity,
-                detail=json.dumps(detail, ensure_ascii=False, default=str), incident_id=incident_id,
+                detail=fog_crypto.encrypt(json.dumps(detail, ensure_ascii=False, default=str)), incident_id=incident_id,
             )).inserted_primary_key[0]
         if self.alert_log:
             self._write_ecs(alert_id, incident_id, ts, source, kind, severity, entity, detail)
@@ -187,18 +335,20 @@ class Store:
 
     def _write_ecs(self, alert_id, incident_id, ts, source, kind, severity, entity, detail):
         category = {"network": "network", "phishing": "email", "llm": "intrusion_detection"}.get(source, source)
+        # الـ SIEM ياخذ الملخص بس، بدون نص الإيميل او الرسالة (البيانات الحساسة تبقى مشفرة بالقاعدة)
+        safe = {k: v for k, v in (detail or {}).items() if k not in SENSITIVE_DETAIL} if isinstance(detail, dict) else {}
         event = {
             "@timestamp": _iso(ts),
             "event": {"kind": "alert", "category": [category], "action": kind, "id": str(alert_id),
                       "severity": SEVERITY_RANK.get(severity, 0) * 25, "module": "fog_ids"},
             "rule": {"name": kind},
             "labels": {"severity": severity, "incident_id": str(incident_id)},
-            "fog": detail,
+            "fog": safe,
         }
         if source == "network":
             event["source"] = {"ip": entity}
-            if isinstance(detail, dict) and detail.get("dst_ip"):
-                event["destination"] = {"ip": detail["dst_ip"]}
+            if safe.get("dst_ip"):
+                event["destination"] = {"ip": safe["dst_ip"]}
         elif source == "phishing":
             event["email"] = {"from": {"address": [entity]}}
         else:
@@ -209,7 +359,7 @@ class Store:
 
     def _alert_dict(self, row):
         d = dict(row._mapping)
-        d["detail"] = json.loads(d["detail"]) if d.get("detail") else None
+        d["detail"] = json.loads(fog_crypto.decrypt(d["detail"])) if d.get("detail") else None
         return d
 
     def get_alert(self, alert_id):
@@ -229,10 +379,15 @@ class Store:
         with self.engine.connect() as c:
             return [self._alert_dict(r) for r in c.execute(q).all()]
 
-    def list_incidents(self, limit=100, status=None):
+    def list_incidents(self, limit=100, status=None, source=None, min_severity=None):
         q = select(incidents).order_by(desc(incidents.c.last_ts)).limit(limit)
         if status:
             q = q.where(incidents.c.status == status)
+        if source:
+            q = q.where(incidents.c.source == source)
+        if min_severity:
+            q = q.where(incidents.c.severity.in_([s for s, r in SEVERITY_RANK.items()
+                                                  if r >= SEVERITY_RANK[min_severity]]))
         with self.engine.connect() as c:
             return [dict(r._mapping) for r in c.execute(q).all()]
 
@@ -246,35 +401,99 @@ class Store:
                 feedback=label, feedback_by=by)).rowcount > 0
         return self.get_alert(alert_id) if ok else None
 
-    # ---------- خط الأساس ----------
-    def add_baseline_sample(self, connection, origin):
+    # ---------- طلبات الموافقة (أربع عيون) ----------
+    def propose_label(self, kind, alert_id, payload, proposed_by, auto_check):
         with self.engine.begin() as c:
-            c.execute(insert(baseline_samples).values(ts=time.time(), origin=origin,
+            return c.execute(insert(pending_labels).values(
+                ts=time.time(), kind=kind, alert_id=alert_id,
+                payload=fog_crypto.encrypt(json.dumps(payload, ensure_ascii=False, default=str)),
+                proposed_by=proposed_by, auto_check=json.dumps(auto_check, ensure_ascii=False), status="pending",
+            )).inserted_primary_key[0]
+
+    def _label_dict(self, row):
+        d = dict(row._mapping)
+        d["payload"] = json.loads(fog_crypto.decrypt(d["payload"]))
+        d["auto_check"] = json.loads(d["auto_check"]) if d["auto_check"] else None
+        return d
+
+    def get_label(self, label_id):
+        with self.engine.connect() as c:
+            row = c.execute(select(pending_labels).where(pending_labels.c.id == label_id)).first()
+        return self._label_dict(row) if row else None
+
+    def list_labels(self, status="pending", limit=200):
+        q = select(pending_labels).order_by(desc(pending_labels.c.id)).limit(limit)
+        if status:
+            q = q.where(pending_labels.c.status == status)
+        with self.engine.connect() as c:
+            return [self._label_dict(r) for r in c.execute(q).all()]
+
+    def review_label(self, label_id, status, reviewer):
+        with self.engine.begin() as c:
+            return c.execute(update(pending_labels).where(
+                pending_labels.c.id == label_id, pending_labels.c.status == "pending").values(
+                status=status, reviewed_by=reviewer, reviewed_ts=time.time())).rowcount > 0
+
+    # ---------- خط الأساس ----------
+    def add_baseline_sample(self, connection, origin, ts=None):
+        with self.engine.begin() as c:
+            c.execute(insert(baseline_samples).values(ts=ts or time.time(), origin=origin,
                                                       connection=json.dumps(connection, default=str)))
 
-    def baseline_samples(self, origin=None):
-        q = select(baseline_samples.c.connection)
+    def baseline_samples(self, origin=None, since=None):
+        q = select(baseline_samples.c.connection, baseline_samples.c.origin)
         if origin:
             q = q.where(baseline_samples.c.origin == origin)
+        if since:
+            q = q.where(baseline_samples.c.ts >= since)
         with self.engine.connect() as c:
-            return [json.loads(r.connection) for r in c.execute(q).all()]
+            return [(json.loads(r.connection), r.origin) for r in c.execute(q).all()]
 
     def count_baseline_samples(self):
         with self.engine.connect() as c:
             rows = c.execute(select(baseline_samples.c.origin, func.count()).group_by(baseline_samples.c.origin)).all()
         return {origin: n for origin, n in rows}
 
+    def prune_baseline(self, older_than):
+        with self.engine.begin() as c:
+            return c.execute(delete(baseline_samples).where(baseline_samples.c.ts < older_than)).rowcount
+
     # ---------- بلاغات التصيد ----------
     def add_report(self, reporter, subject, body, label):
         with self.engine.begin() as c:
             return c.execute(insert(phishing_reports).values(
-                ts=time.time(), reporter=reporter, subject=(subject or "")[:1000], body=(body or "")[:MAX_TEXT],
-                label=label)).inserted_primary_key[0]
+                ts=time.time(), reporter=reporter, subject=fog_crypto.encrypt((subject or "")[:1000]),
+                body=fog_crypto.encrypt((body or "")[:MAX_TEXT]), label=label)).inserted_primary_key[0]
 
     def list_reports(self, limit=1000):
         with self.engine.connect() as c:
             rows = c.execute(select(phishing_reports).order_by(desc(phishing_reports.c.id)).limit(limit)).all()
-        return [dict(r._mapping) for r in rows]
+        out = []
+        for r in rows:
+            d = dict(r._mapping)
+            d["subject"], d["body"] = fog_crypto.decrypt(d["subject"]), fog_crypto.decrypt(d["body"])
+            out.append(d)
+        return out
+
+    # ---------- مدة الاحتفاظ ----------
+    def purge(self, retention_days=RETENTION_DAYS, now=None):
+        """بعد مدة الاحتفاظ: نمسح المحتوى الحساس من الإنذارات (نخلي النوع والخطورة والجهاز للإحصاء)،
+        ونحذف بلاغات التصيد وطلبات الموافقة المنتهية. سجل التدقيق ما ينمسح (إضافة فقط)."""
+        cutoff = (now or time.time()) - retention_days * 86400
+        redacted = 0
+        with self.engine.begin() as c:
+            for row in c.execute(select(alerts.c.id, alerts.c.detail).where(alerts.c.ts < cutoff)).all():
+                detail = json.loads(fog_crypto.decrypt(row.detail)) if row.detail else {}
+                if isinstance(detail, dict) and any(k in detail for k in SENSITIVE_DETAIL):
+                    clean = {k: v for k, v in detail.items() if k not in SENSITIVE_DETAIL}
+                    clean["redacted"] = True
+                    c.execute(update(alerts).where(alerts.c.id == row.id).values(
+                        detail=fog_crypto.encrypt(json.dumps(clean, ensure_ascii=False, default=str))))
+                    redacted += 1
+            reports = c.execute(delete(phishing_reports).where(phishing_reports.c.ts < cutoff)).rowcount
+            labels = c.execute(delete(pending_labels).where(pending_labels.c.ts < cutoff,
+                                                            pending_labels.c.status != "pending")).rowcount
+        return {"alerts_redacted": redacted, "reports_deleted": reports, "labels_deleted": labels}
 
 
 _store = None

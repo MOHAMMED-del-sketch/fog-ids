@@ -1,0 +1,241 @@
+<!doctype html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>FOG IDS · SOC</title>
+<style>
+:root{--bg:#0d1117;--panel:#161b22;--line:#30363d;--text:#e6edf3;--muted:#8b949e;--accent:#58a6ff;
+--high:#f85149;--medium:#d29922;--low:#3fb950;--none:#8b949e}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font:14px/1.5 system-ui,-apple-system,"Segoe UI",Tahoma,sans-serif}
+header{display:flex;flex-wrap:wrap;gap:12px;align-items:center;justify-content:space-between;padding:12px 20px;
+border-bottom:1px solid var(--line);background:var(--panel)}
+h1{font-size:18px;margin:0}
+main{padding:16px 20px;max-width:1400px;margin:auto}
+.tabs{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:14px}
+button{background:#21262d;color:var(--text);border:1px solid var(--line);border-radius:6px;padding:6px 12px;
+cursor:pointer;font:inherit}
+button:hover{border-color:var(--accent)}
+button.on{background:var(--accent);color:#0d1117;border-color:var(--accent)}
+button.ok{border-color:var(--low)} button.bad{border-color:var(--high)}
+input,select{background:var(--bg);color:var(--text);border:1px solid var(--line);border-radius:6px;padding:6px 8px;font:inherit}
+.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:10px;margin-bottom:14px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:12px}
+.card b{display:block;font-size:22px}
+.card span{color:var(--muted);font-size:12px}
+table{width:100%;border-collapse:collapse;background:var(--panel);border:1px solid var(--line);border-radius:8px;overflow:hidden}
+th,td{padding:8px 10px;border-bottom:1px solid var(--line);text-align:start;vertical-align:top}
+th{color:var(--muted);font-weight:600;font-size:12px}
+tr.click{cursor:pointer} tr.click:hover td{background:#1c2129}
+.sev{display:inline-block;padding:1px 8px;border-radius:10px;font-size:12px;font-weight:600;color:#0d1117}
+.sev.high{background:var(--high)} .sev.medium{background:var(--medium)} .sev.low{background:var(--low)} .sev.none{background:var(--none)}
+pre{white-space:pre-wrap;word-break:break-word;background:var(--bg);border:1px solid var(--line);border-radius:6px;
+padding:10px;max-height:320px;overflow:auto;direction:ltr;text-align:left;font-size:12px}
+.muted{color:var(--muted)} .err{color:var(--high)} .row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+#detail{margin-top:14px}
+.hidden{display:none}
+@media (max-width:700px){th:nth-child(n+5),td:nth-child(n+5){display:none}}
+</style>
+</head>
+<body>
+<header>
+  <h1>FOG IDS · لوحة المحلل</h1>
+  <div class="row">
+    <input id="key" type="password" placeholder="مفتاح API" autocomplete="off" size="22">
+    <input id="code" inputmode="numeric" placeholder="كود MFA (للـ admin)" size="14" maxlength="6">
+    <button id="login">دخول</button>
+    <button id="logout" class="hidden">خروج</button>
+    <span id="who" class="muted"></span>
+  </div>
+</header>
+<main>
+  <p id="msg" class="muted">ادخل مفتاحك. المفتاح ما ينحفظ بالمتصفح؛ ينحفظ توكن 15 دقيقة بس لهذي الجلسة.</p>
+  <div id="app" class="hidden">
+    <div class="cards" id="cards"></div>
+    <div class="tabs">
+      <button data-tab="incidents" class="on">الحوادث</button>
+      <button data-tab="labels">بانتظار الموافقة</button>
+      <button data-tab="baseline">خط الأساس</button>
+      <button data-tab="audit">التدقيق</button>
+    </div>
+    <section id="tab-incidents">
+      <div class="row" style="margin-bottom:8px">
+        <select id="f-status"><option value="open">مفتوحة</option><option value="investigating">قيد التحقيق</option>
+          <option value="closed">مغلقة</option><option value="">الكل</option></select>
+        <select id="f-source"><option value="">كل المصادر</option><option value="network">شبكة</option>
+          <option value="phishing">تصيد</option><option value="llm">LLM</option></select>
+        <button id="refresh">تحديث</button>
+      </div>
+      <table><thead><tr><th>#</th><th>الخطورة</th><th>المصدر</th><th>الجهة</th><th>النوع</th><th>إنذارات</th><th>آخر نشاط</th><th>الحالة</th></tr></thead>
+        <tbody id="incidents"></tbody></table>
+      <div id="detail"></div>
+    </section>
+    <section id="tab-labels" class="hidden">
+      <p class="muted">أي تصنيف يدخل التدريب يحتاج موافقة شخص ثاني (أربع عيون). الفحص الآلي يرفض العينات اللي تشبه هجوم معروف.</p>
+      <table><thead><tr><th>#</th><th>النوع</th><th>اقترحه</th><th>الفحص الآلي</th><th>المحتوى</th><th></th></tr></thead>
+        <tbody id="labels"></tbody></table>
+    </section>
+    <section id="tab-baseline" class="hidden"><pre id="baseline"></pre></section>
+    <section id="tab-audit" class="hidden">
+      <div class="row" style="margin-bottom:8px"><button id="verify">تحقق من سلامة السجل</button><span id="verify-out"></span></div>
+      <table><thead><tr><th>الوقت</th><th>المستخدم</th><th>الطلب</th><th>النتيجة</th><th>IP</th></tr></thead><tbody id="audit"></tbody></table>
+    </section>
+  </div>
+</main>
+<script>
+"use strict";
+// كل البيانات من المهاجم (نص الإيميل، رسالة المحادثة، اسم المرسل)، فتنكتب بـ textContent فقط، ابداً innerHTML.
+let token = sessionStorage.getItem("fog_token") || "";
+let me = null;
+const $ = (id) => document.getElementById(id);
+const el = (tag, text, cls) => { const e = document.createElement(tag); if (text !== undefined) e.textContent = text; if (cls) e.className = cls; return e; };
+const time = (t) => t ? new Date(t * 1000).toLocaleString() : "";
+const sev = (s) => el("span", s, "sev " + (["high","medium","low","none"].includes(s) ? s : "none"));
+function say(text, bad) { $("msg").textContent = text; $("msg").className = bad ? "err" : "muted"; }
+
+async function api(path, body) {
+  const opts = { method: body === undefined ? "GET" : "POST", headers: { "Authorization": "Bearer " + token } };
+  if (body !== undefined) { opts.headers["Content-Type"] = "application/json"; opts.body = JSON.stringify(body); }
+  const r = await fetch(path, opts);
+  if (r.status === 401) { logout("انتهت الجلسة، ادخل مرة ثانية"); throw new Error("401"); }
+  const data = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(typeof data.detail === "string" ? data.detail : JSON.stringify(data.detail || data));
+  return data;
+}
+
+$("login").onclick = async () => {
+  const key = $("key").value.trim(), code = $("code").value.trim();
+  if (!key) return say("ادخل المفتاح", true);
+  try {
+    const r = await fetch("/auth/token", { method: "POST", headers: { "Content-Type": "application/json", "X-API-Key": key },
+      body: JSON.stringify(code ? { code } : {}) });
+    const data = await r.json();
+    if (!r.ok) return say(data.detail || "فشل الدخول", true);
+    token = data.token; sessionStorage.setItem("fog_token", token);
+    $("key").value = ""; $("code").value = "";
+    start();
+  } catch (e) { say(e.message, true); }
+};
+$("logout").onclick = () => logout("طلعت");
+function logout(text) { token = ""; me = null; sessionStorage.removeItem("fog_token");
+  $("app").classList.add("hidden"); $("logout").classList.add("hidden"); $("who").textContent = ""; say(text); }
+
+async function start() {
+  try { me = await api("/whoami"); } catch (e) { return; }
+  $("who").textContent = `${me.name} · ${me.role}${me.mfa ? " · MFA ✓" : ""}`;
+  $("app").classList.remove("hidden"); $("logout").classList.remove("hidden");
+  say(me.role === "admin" && !me.mfa ? "دخلت بدون MFA: عمليات المدير (الموافقات، التدقيق) تحتاج كود المصادقة." : "");
+  loadIncidents(); loadCards();
+}
+
+document.querySelectorAll("[data-tab]").forEach(b => b.onclick = () => {
+  document.querySelectorAll("[data-tab]").forEach(x => x.classList.toggle("on", x === b));
+  ["incidents","labels","baseline","audit"].forEach(t => $("tab-" + t).classList.toggle("hidden", t !== b.dataset.tab));
+  ({ incidents: loadIncidents, labels: loadLabels, baseline: loadBaseline, audit: loadAudit })[b.dataset.tab]();
+});
+$("refresh").onclick = loadIncidents; $("f-status").onchange = loadIncidents; $("f-source").onchange = loadIncidents;
+
+async function loadCards() {
+  const all = await api("/incidents?limit=1000&status=open");
+  const c = $("cards"); c.replaceChildren();
+  const add = (n, label) => { const d = el("div", undefined, "card"); d.append(el("b", n), el("span", label)); c.append(d); };
+  add(all.length, "حوادث مفتوحة");
+  add(all.filter(i => i.severity === "high").length, "خطورة عالية");
+  add(all.reduce((s, i) => s + i.alert_count, 0), "إنذارات بالحوادث المفتوحة");
+  try { add((await api("/labels")).length, "بانتظار الموافقة"); } catch (e) {}
+}
+
+async function loadIncidents() {
+  const q = new URLSearchParams({ limit: 200 });
+  if ($("f-status").value) q.set("status", $("f-status").value);
+  if ($("f-source").value) q.set("source", $("f-source").value);
+  const rows = await api("/incidents?" + q);
+  const body = $("incidents"); body.replaceChildren();
+  if (!rows.length) { const tr = el("tr"); const td = el("td", "ماكو حوادث", "muted"); td.colSpan = 8; tr.append(td); body.append(tr); }
+  for (const i of rows) {
+    const tr = el("tr", undefined, "click");
+    const s = el("td"); s.append(sev(i.severity));
+    tr.append(el("td", i.id), s, el("td", i.source), el("td", i.entity), el("td", i.kind), el("td", i.alert_count),
+      el("td", time(i.last_ts)), el("td", i.status));
+    tr.onclick = () => showIncident(i);
+    body.append(tr);
+  }
+}
+
+async function showIncident(inc) {
+  const box = $("detail"); box.replaceChildren(el("h3", `حادثة #${inc.id} · ${inc.entity}`));
+  const actions = el("div", undefined, "row");
+  for (const [st, label] of [["investigating","قيد التحقيق"],["closed","إغلاق"],["open","إعادة فتح"]]) {
+    const b = el("button", label);
+    b.onclick = async () => { try { await api(`/incidents/${inc.id}/status`, { status: st }); inc.status = st; loadIncidents(); loadCards(); say(`الحادثة #${inc.id}: ${label}`); } catch (e) { say(e.message, true); } };
+    actions.append(b);
+  }
+  box.append(actions);
+  const alerts = await api(`/alerts?incident_id=${inc.id}&limit=50`);
+  const table = el("table"); const head = el("tr");
+  ["#","الوقت","الخطورة","النوع","رأي المحلل",""].forEach(h => head.append(el("th", h)));
+  const thead = el("thead"); thead.append(head); table.append(thead);
+  const tbody = el("tbody"); table.append(tbody);
+  for (const a of alerts) {
+    const tr = el("tr"); const s = el("td"); s.append(sev(a.severity));
+    const btns = el("td"); const row = el("div", undefined, "row");
+    for (const [lab, text, cls] of [["true_positive","هجوم حقيقي","ok"],["false_positive","إنذار كاذب","bad"]]) {
+      const b = el("button", text, cls);
+      b.onclick = async () => { try { const r = await api(`/alerts/${a.id}/feedback`, { label: lab });
+        say(r.status === "pending_review" ? `انرسل للمراجعة (#${r.label_id})` + (r.auto_check.block ? " ⚠ الفحص الآلي رفضه: " + r.auto_check.reasons.join("، ") : "") : "انحفظ");
+        showIncident(inc); } catch (e) { say(e.message, true); } };
+      row.append(b);
+    }
+    const show = el("button", "التفاصيل"); const pre = el("pre", JSON.stringify(a.detail, null, 2), "hidden");
+    show.onclick = () => pre.classList.toggle("hidden");
+    row.append(show); btns.append(row);
+    tr.append(el("td", a.id), el("td", time(a.ts)), s, el("td", a.kind), el("td", a.feedback ? `${a.feedback} (${a.feedback_by})` : "—"), btns);
+    tbody.append(tr);
+    const tr2 = el("tr"); const td2 = el("td"); td2.colSpan = 6; td2.append(pre); tr2.append(td2); tbody.append(tr2);
+  }
+  box.append(table);
+}
+
+async function loadLabels() {
+  const body = $("labels"); body.replaceChildren();
+  let rows; try { rows = await api("/labels"); } catch (e) { return say(e.message, true); }
+  if (!rows.length) { const tr = el("tr"); const td = el("td", "ماكو شي ينتظر", "muted"); td.colSpan = 6; tr.append(td); body.append(tr); }
+  for (const l of rows) {
+    const chk = l.auto_check || {};
+    const check = el("td", chk.block ? "⚠ مرفوض: " + (chk.reasons || []).join("، ") : ((chk.warnings || []).join("، ") || "✓ سليم"), chk.block ? "err" : "");
+    const p = l.payload || {};
+    const content = el("td"); content.append(el("pre", p.connection ? JSON.stringify(p.connection) : `[${p.label}] ${p.subject || ""}\n${(p.body || "").slice(0, 600)}`));
+    const act = el("td"); const row = el("div", undefined, "row");
+    const own = me && l.proposed_by === me.name;
+    for (const [d, text, cls] of [["approve","موافقة","ok"],["reject","رفض","bad"]]) {
+      const b = el("button", text, cls); b.disabled = own; if (own) b.title = "ما تقدر تراجع اقتراحك (أربع عيون)";
+      b.onclick = async () => {
+        let override = false;
+        if (d === "approve" && chk.block) { override = confirm("الفحص الآلي رفض هذي العينة. الموافقة رغمه تنسجل باسمك بالتدقيق. متأكد؟"); if (!override) return; }
+        try { await api(`/labels/${l.id}/${d}`, { override }); say(`#${l.id}: ${text}`); loadLabels(); loadCards(); } catch (e) { say(e.message, true); }
+      };
+      row.append(b);
+    }
+    act.append(row);
+    const tr = el("tr");
+    tr.append(el("td", l.id), el("td", l.kind), el("td", l.proposed_by), check, content, act);
+    body.append(tr);
+  }
+}
+
+async function loadBaseline() { try { $("baseline").textContent = JSON.stringify(await api("/baseline/status"), null, 2); } catch (e) { $("baseline").textContent = e.message; } }
+
+async function loadAudit() {
+  const body = $("audit"); body.replaceChildren();
+  let rows; try { rows = await api("/audit?limit=200"); } catch (e) { return say(e.message, true); }
+  for (const r of rows) { const tr = el("tr"); tr.append(el("td", time(r.ts)), el("td", `${r.user || "—"} (${r.role || "—"})`), el("td", `${r.method} ${r.path}`), el("td", r.status), el("td", r.ip)); body.append(tr); }
+}
+$("verify").onclick = async () => { try { const v = await api("/audit/verify");
+  $("verify-out").textContent = v.ok ? `✓ السجل سليم (${v.checked} سطر)` : `✗ السجل انلعب بيه عند السطر #${v.broken_at_id}`;
+  $("verify-out").className = v.ok ? "" : "err"; } catch (e) { say(e.message, true); } };
+
+if (token) start();
+</script>
+</body>
+</html>

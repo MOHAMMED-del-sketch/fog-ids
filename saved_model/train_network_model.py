@@ -138,9 +138,17 @@ def main():
     binary_report("CTU-IoT-Malware-Capture-1-1", holdout["attack_type"].values, score, threshold)
     print("  predicted types on its attacks:", pd.Series(pred[holdout["attack_type"].values != "normal"]).value_counts().head(4).to_dict())
 
+    path = os.path.join(HERE, "network_model_v2.pkl")
     joblib.dump({"model": model, "encoder": enc, "threshold": threshold, "classes": list(model.classes_)},
-                os.path.join(HERE, "network_model_v2.pkl"), compress=3)
-    print(f"\nsaved network_model_v2.pkl in {time.time() - t0:.0f}s")
+                path, compress=3)
+    hold_rec, hold_fa = binary_report("(registry)", holdout["attack_type"].values, score, threshold)
+    import mlops
+    version = mlops.record("network", path, {"threshold": threshold, "iot23_holdout_recall": round(hold_rec, 4),
+                                             "iot23_holdout_false_alarms": round(hold_fa, 4)},
+                           ["TON_IoT train_test_network.csv", "IoT-23 network_data/iot23"] +
+                           (["local_normal"] if local is not None else []),
+                           reference_scores=val_score)  # توزيع الاحتمالات وقت التدريب: مرجع مراقبة الانحراف
+    print(f"\nsaved network_model_v2.pkl (registry version {version}) in {time.time() - t0:.0f}s")
 
 
 if __name__ == "__main__":

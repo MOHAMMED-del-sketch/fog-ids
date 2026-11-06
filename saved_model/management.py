@@ -1,24 +1,35 @@
 # -*- coding: utf-8 -*-
 """
-Endpoints مشتركة بين api.py و phishing_api.py: الإنذارات، الحوادث، رأي المحلل، المستخدمين، سجل التدقيق.
+Endpoints مشتركة بين api.py و phishing_api.py: الدخول و MFA، المستخدمين، الإنذارات والحوادث، الموافقات، التدقيق.
 
-رأي المحلل يرجع للتدريب (feedback loop):
-  - إنذار شبكة "false_positive"  -> الاتصال ينضاف لعينات خط الأساس كترافيك طبيعي، فبعد /baseline/fit ما يتكرر
-  - إنذار تصيد                   -> الإيميل ينضاف لبلاغات التصيد بالتصنيف الصحيح، ويدخل بالتدريب الجاي
+مبدأ الأربع عيون (maker-checker) ضد تسميم التدريب:
+  analyst يقترح "هذا إنذار كاذب" -> فحص آلي -> ينتظر بـ /labels -> admin ثاني (مو نفس الشخص، وبـ MFA) يوافق
+  -> بس هسه يدخل خط الأساس او تدريب التصيد. الفحص الآلي يرفض العينة اذا تشبه هجوم معروف
+  (الموديل متأكد إنها هجوم، عنوان بقائمة خبيثة، إيميل بيه أدلة تصيد قوية)، والموافقة عليها تحتاج override صريح ينسجل.
 """
+import time
 from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 
+import fog_crypto
+import security
 import storage
 from security import require
 
 router = APIRouter()
+# api.py و phishing_api.py يسجلون هنا الفحص الآلي وتطبيق الموافقة لكل نوع، حتى ما يصير import دائري
+AUTO_CHECKS = {}  # kind -> fn(payload) -> {"block": bool, "reasons": [...]}
+APPLIERS = {}  # kind -> fn(payload, store)
 
 
 class Feedback(BaseModel):
     label: Literal["true_positive", "false_positive"]
+
+
+class Review(BaseModel):
+    override: bool = False  # موافقة رغم إن الفحص الآلي رفض (تنسجل بالتدقيق)
 
 
 class IncidentStatus(BaseModel):
@@ -30,57 +41,105 @@ class NewUser(BaseModel):
     role: Literal["viewer", "analyst", "admin"]
 
 
-@router.get("/alerts")
-def list_alerts(limit: int = 100, source: str | None = None, min_severity: str | None = None,
-                incident_id: int | None = None, user=Depends(require("viewer"))):
-    if min_severity and min_severity not in storage.SEVERITY_RANK:
-        raise HTTPException(400, "min_severity must be none/low/medium/high")
-    return storage.get_store().list_alerts(min(limit, 1000), source, min_severity, incident_id)
+class TokenRequest(BaseModel):
+    code: str | None = Field(default=None, max_length=10)
 
 
-@router.get("/incidents")
-def list_incidents(limit: int = 100, status: str | None = None, user=Depends(require("viewer"))):
-    return storage.get_store().list_incidents(min(limit, 1000), status)
+class Code(BaseModel):
+    code: str = Field(max_length=10)
 
 
-@router.post("/incidents/{incident_id}/status")
-def set_incident_status(incident_id: int, data: IncidentStatus, user=Depends(require("analyst"))):
-    if not storage.get_store().set_incident_status(incident_id, data.status):
-        raise HTTPException(404, "incident not found")
-    return {"incident_id": incident_id, "status": data.status}
-
-
-@router.post("/alerts/{alert_id}/feedback")
-def alert_feedback(alert_id: int, data: Feedback, user=Depends(require("analyst"))):
+# ========== الدخول و MFA ==========
+@router.post("/auth/token")
+def auth_token(data: TokenRequest, user=Depends(require("viewer", need_mfa=False))):
+    """يبدل مفتاح API طويل العمر بتوكن 15 دقيقة. مع كود TOTP الصحيح، التوكن يفتح عمليات admin."""
+    if user["via"] != "api-key":
+        raise HTTPException(400, "use your personal API key to get a token")
     store = storage.get_store()
-    alert = store.set_feedback(alert_id, data.label, user["name"])
-    if alert is None:
-        raise HTTPException(404, "alert not found")
-    detail = alert["detail"] or {}
-    learned = None
-    if alert["source"] == "network" and data.label == "false_positive" and detail.get("connection"):
-        store.add_baseline_sample(detail["connection"], "feedback")
-        learned = "connection added to the baseline as normal traffic (applies after /baseline/fit)"
-    elif alert["source"] == "phishing" and detail.get("body") is not None:
-        label = "legit" if data.label == "false_positive" else "phishing"
-        store.add_report(user["name"], detail.get("subject", ""), detail["body"], label)
-        learned = f"email saved as '{label}' for the next phishing model training"
-    return {"alert_id": alert_id, "feedback": data.label, "learned": learned}
+    secret = store.get_user(user["name"])["totp_secret"]
+    mfa = False
+    if secret:
+        if security.mfa_locked(user["name"]):
+            raise HTTPException(429, "too many wrong codes - MFA locked for 15 minutes")
+        if not fog_crypto.verify_totp(secret, data.code):
+            security.mfa_failed(user["name"])
+            raise HTTPException(401, "wrong or missing authenticator code")
+        mfa = True
+    token = fog_crypto.issue_token(user["name"], user["role"], mfa, store.security_epoch())
+    return {"token": token, "expires_in": fog_crypto.TOKEN_TTL_SECONDS, "mfa": mfa}
 
 
+@router.post("/auth/mfa/enroll")
+def mfa_enroll(user=Depends(require("viewer", need_mfa=False))):
+    store = storage.get_store()
+    if user["via"] not in ("api-key", "token"):
+        raise HTTPException(400, "MFA enrollment is for local users")
+    current = store.get_user(user["name"])
+    if current["totp_secret"] and not user.get("mfa"):
+        # والا اللي سرق المفتاح يسجل جهازه هو بدل جهاز صاحب الحساب
+        raise HTTPException(403, "MFA already enrolled: re-enrolling needs a token with MFA")
+    secret = fog_crypto.new_totp_secret()
+    store.set_setting(f"pending_totp:{user['name']}", fog_crypto.encrypt(secret))
+    return {"secret": secret, "otpauth_uri": fog_crypto.totp_uri(secret, user["name"]),
+            "next": "add it to your authenticator app, then POST /auth/mfa/confirm with a code"}
+
+
+@router.post("/auth/mfa/confirm")
+def mfa_confirm(data: Code, user=Depends(require("viewer", need_mfa=False))):
+    store = storage.get_store()
+    pending = store.get_setting(f"pending_totp:{user['name']}")
+    if not pending:
+        raise HTTPException(400, "start with /auth/mfa/enroll")
+    secret = fog_crypto.decrypt(pending)
+    if not fog_crypto.verify_totp(secret, data.code):
+        raise HTTPException(401, "wrong code")
+    store.set_totp(user["name"], secret)
+    store.set_setting(f"pending_totp:{user['name']}", "")
+    return {"mfa": "enabled"}
+
+
+@router.post("/keys/rotate")
+def rotate_own_key(user=Depends(require("viewer", need_mfa=False))):
+    store = storage.get_store()
+    if user["via"] not in ("api-key", "token"):
+        raise HTTPException(400, "only local users have API keys")
+    if store.get_user(user["name"])["totp_secret"] and not user.get("mfa"):
+        raise HTTPException(403, "rotating your key needs a token with MFA")
+    return {"name": user["name"], "api_key": store.rotate_key(user["name"]),
+            "note": "the old key stopped working - save this one now"}
+
+
+@router.post("/keys/revoke-all")
+def revoke_all(user=Depends(require("admin"))):
+    """زر الطوارئ عند الشك بتسريب: كل المفاتيح والتوكنات تبطل (عدا اللي ضغط الزر، حتى ما ينقفل النظام)."""
+    revoked = storage.get_store().revoke_all_keys(except_name=user["name"])
+    return {"revoked": revoked, "note": "every other user needs a new key: POST /users/{name}/rotate"}
+
+
+@router.get("/whoami")
+def whoami(user=Depends(require("viewer", need_mfa=False))):
+    return user
+
+
+# ========== المستخدمين ==========
 @router.get("/users")
 def list_users(user=Depends(require("admin"))):
     return storage.get_store().list_users()
 
 
 @router.post("/users")
-def create_user(data: NewUser, user=Depends(require("admin"))):
+def create_user(data: NewUser, user=Depends(require("admin", allow_bootstrap=True))):
+    if user.get("bootstrap") and data.role != "admin":
+        raise HTTPException(403, "the bootstrap token can only create the first admin")
     try:
         key = storage.get_store().add_user(data.name, data.role)
     except Exception as error:
         raise HTTPException(400, f"could not create user: {type(error).__name__}")
+    if user.get("bootstrap"):
+        security.consume_bootstrap()
     return {"name": data.name, "role": data.role, "api_key": key,
-            "note": "save this key now - it is stored hashed and cannot be shown again"}
+            "note": "save this key now - it is stored hashed and cannot be shown again. "
+                    "Admins: enroll MFA next (POST /auth/mfa/enroll)."}
 
 
 @router.post("/users/{name}/disable")
@@ -90,11 +149,111 @@ def disable_user(name: str, user=Depends(require("admin"))):
     return {"name": name, "active": False}
 
 
+@router.post("/users/{name}/rotate")
+def rotate_user_key(name: str, user=Depends(require("admin"))):
+    key = storage.get_store().rotate_key(name)
+    if not key:
+        raise HTTPException(404, "user not found")
+    return {"name": name, "api_key": key}
+
+
+# ========== الإنذارات والحوادث ==========
+@router.get("/alerts")
+def list_alerts(limit: int = 100, source: str | None = None, min_severity: str | None = None,
+                incident_id: int | None = None, user=Depends(require("viewer"))):
+    if min_severity and min_severity not in storage.SEVERITY_RANK:
+        raise HTTPException(400, "min_severity must be none/low/medium/high")
+    return storage.get_store().list_alerts(min(limit, 1000), source, min_severity, incident_id)
+
+
+@router.get("/incidents")
+def list_incidents(limit: int = 100, status: str | None = None, source: str | None = None,
+                   user=Depends(require("viewer"))):
+    return storage.get_store().list_incidents(min(limit, 1000), status, source)
+
+
+@router.post("/incidents/{incident_id}/status")
+def set_incident_status(incident_id: int, data: IncidentStatus, user=Depends(require("analyst"))):
+    if not storage.get_store().set_incident_status(incident_id, data.status):
+        raise HTTPException(404, "incident not found")
+    return {"incident_id": incident_id, "status": data.status}
+
+
+def propose(kind, alert_id, payload, user):
+    """يدخل التصنيف لقائمة الانتظار بعد الفحص الآلي. ما يأثر على التدريب لحد ما admin ثاني يوافق."""
+    # نوع ما عنده فحص بهذي الخدمة (مثلاً تصنيف تصيد انرسل لخدمة الشبكة) = مرفوض، حتى ما يلتف أحد على الفحص
+    missing = {"block": True, "reasons": [f"no automatic check for '{kind}' in this service - submit it through "
+                                          "the service that owns it"]}
+    check = AUTO_CHECKS[kind](payload) if kind in AUTO_CHECKS else missing
+    label_id = storage.get_store().propose_label(kind, alert_id, payload, user["name"], check)
+    return {"label_id": label_id, "status": "pending_review", "auto_check": check}
+
+
+@router.post("/alerts/{alert_id}/feedback")
+def alert_feedback(alert_id: int, data: Feedback, user=Depends(require("analyst"))):
+    store = storage.get_store()
+    alert = store.get_alert(alert_id)
+    if alert is None:
+        raise HTTPException(404, "alert not found")
+    detail = alert["detail"] or {}
+    if alert["source"] == "network" and data.label == "false_positive" and detail.get("connection"):
+        result = propose("network_false_positive", alert_id, {"connection": detail["connection"]}, user)
+    elif alert["source"] == "phishing" and detail.get("body") is not None:
+        result = propose("phishing_label", alert_id, {
+            "subject": detail.get("subject", ""), "body": detail["body"],
+            "label": "legit" if data.label == "false_positive" else "phishing"}, user)
+    else:
+        result = {"status": "recorded", "note": "this feedback does not change any training data"}
+    store.set_feedback(alert_id, data.label, user["name"])
+    return {"alert_id": alert_id, "feedback": data.label, **result}
+
+
+# ========== المراجعة (الأربع عيون) ==========
+@router.get("/labels")
+def list_labels(status: str | None = "pending", user=Depends(require("analyst"))):
+    return storage.get_store().list_labels(status)
+
+
+@router.post("/labels/{label_id}/{decision}")
+def review_label(label_id: int, decision: Literal["approve", "reject"], data: Review | None = None,
+                 user=Depends(require("admin"))):
+    store = storage.get_store()
+    label = store.get_label(label_id)
+    if label is None or label["status"] != "pending":
+        raise HTTPException(404, "no pending label with this id")
+    if label["proposed_by"] == user["name"]:
+        raise HTTPException(403, "four-eyes rule: someone else must review your own proposal")
+    if decision == "approve" and (label["auto_check"] or {}).get("block") and not (data and data.override):
+        raise HTTPException(409, {"message": "automatic check rejected this sample; send {\"override\": true} "
+                                             "only if you are sure", "auto_check": label["auto_check"]})
+    if not store.review_label(label_id, "approved" if decision == "approve" else "rejected", user["name"]):
+        raise HTTPException(409, "already reviewed")
+    if decision == "approve":
+        APPLIERS[label["kind"]](label["payload"], store)
+    return {"label_id": label_id, "status": "approved" if decision == "approve" else "rejected",
+            "overridden": bool(decision == "approve" and data and data.override)}
+
+
+# ========== التدقيق والاحتفاظ ==========
 @router.get("/audit")
 def audit(limit: int = 100, user=Depends(require("admin"))):
+    security.flush_audit()
     return storage.get_store().list_audit(min(limit, 1000))
 
 
-@router.get("/whoami")
-def whoami(user=Depends(require("viewer"))):
-    return user
+@router.get("/audit/verify")
+def audit_verify(user=Depends(require("admin"))):
+    security.flush_audit()
+    return storage.get_store().verify_audit()
+
+
+@router.post("/retention/purge")
+def retention_purge(user=Depends(require("admin"))):
+    return {"retention_days": storage.RETENTION_DAYS, **storage.get_store().purge(), "at": time.time()}
+
+
+def _apply_report(payload, store):
+    store.add_report(payload.get("reporter", "review"), payload.get("subject", ""), payload["body"], payload["label"])
+
+
+APPLIERS["phishing_label"] = _apply_report

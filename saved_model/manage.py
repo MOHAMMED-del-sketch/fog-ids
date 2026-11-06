@@ -4,11 +4,20 @@
   python manage.py create-user NAME ROLE     ROLE = viewer / analyst / admin. يطبع المفتاح مرة وحدة بس
   python manage.py list-users
   python manage.py disable-user NAME
+  python manage.py rotate-key NAME           مفتاح جديد (القديم يبطل فوراً)
+  python manage.py enroll-mfa NAME           يطبع رابط otpauth لتطبيق المصادقة (Google/Microsoft Authenticator)
+  python manage.py revoke-all                زر الطوارئ: كل المفاتيح والتوكنات تبطل
+  python manage.py verify-audit              يتأكد إن سجل التدقيق ما انلعب بيه (سلسلة hash)
+  python manage.py purge                     يطبق مدة الاحتفاظ (FOG_RETENTION_DAYS) الآن
+  python manage.py models                    نسخ الموديلات بالسجل
+  python manage.py rollback NAME VERSION     يرجّع موديل لنسخة سابقة (يتحقق من hash الملف)
   python manage.py make-cert [HOST ...]      شهادة HTTPS ذاتية التوقيع بمجلد certs/ (للتجربة والشبكة الداخلية؛
-                                             بالإنتاج استخدم شهادة من جهة موثوقة مثل Let's Encrypt)
+                                             بالإنتاج استخدم Caddy بـ docker-compose او Let's Encrypt)
+هذي الأوامر تشتغل على قاعدة البيانات مباشرة، فهي طريق الطوارئ لمن عنده وصول للسيرفر نفسه.
 """
 import datetime
 import ipaddress
+import json
 import os
 import sys
 
@@ -60,6 +69,34 @@ def main(args):
             print(f"{u['name']:20} {u['role']:8} {'active' if u['active'] else 'disabled'}")
     elif len(args) == 2 and args[0] == "disable-user":
         print("disabled" if store.set_user_active(args[1], False) else "user not found")
+    elif len(args) == 2 and args[0] == "rotate-key":
+        key = store.rotate_key(args[1])
+        print(f"new API key (shown ONCE): {key}" if key else "user not found")
+    elif len(args) == 2 and args[0] == "enroll-mfa":
+        import fog_crypto
+        if not store.get_user(args[1]):
+            sys.exit("user not found")
+        secret = fog_crypto.new_totp_secret()
+        store.set_totp(args[1], secret)
+        print(f"scan or paste into your authenticator app:\n  {fog_crypto.totp_uri(secret, args[1])}\n"
+              f"current code (check it matches the app): {fog_crypto.totp(secret)}")
+    elif args == ["revoke-all"]:
+        print("revoked keys for:", ", ".join(store.revoke_all_keys()) or "(nobody)")
+        print("all short tokens are invalid too. Give users new keys: python manage.py rotate-key NAME")
+    elif args == ["verify-audit"]:
+        print(store.verify_audit())
+    elif args == ["purge"]:
+        print(store.purge())
+    elif args == ["models"]:
+        import mlops
+        for name, versions in mlops.load_registry().items():
+            for v in versions:
+                print(f"{name:18} v{v['version']:<3} {'ACTIVE' if v['active'] else '      '} {v['trained_at'][:19]} "
+                      f"{json.dumps(v['metrics'])}")
+    elif len(args) == 3 and args[0] == "rollback":
+        import mlops
+        target = mlops.rollback(args[1], args[2])
+        print(f"{args[1]} restored to v{target['version']} - restart the API to load it")
     elif args and args[0] == "make-cert":
         make_cert(args[1:])
     else:

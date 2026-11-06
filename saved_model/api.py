@@ -1,22 +1,26 @@
 import json
 import os
 import threading
+import time
 from fastapi import Depends, FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, PlainTextResponse
 from pydantic import BaseModel, Field
 from typing import Literal
 import joblib
 import pandas as pd
-from host_monitor import HostMonitor
+from host_monitor import make_monitor
 from network_features import CATEGORICAL, build_features
 from ollama_client import OLLAMA_MODEL, ask_ollama
 from llm_guard import guarded_chat, load_secrets, scan
 from redteam_dataset import CASES
+import management
+import mlops
 import network_baseline
 import security
 import storage
 from management import router as management_router
+from mlops import METRICS
 from security import require
 from threat_intel import ThreatIntel
 
@@ -27,13 +31,21 @@ PROTECTED_SECRETS = load_secrets()
 # ========== تحميل الموديلات ==========
 # network_model_v2.pkl من train_network_model.py (TON_IoT + IoT-23، بدون src_port وحقول التطبيق)
 NETWORK = joblib.load(os.path.join(HERE, "network_model_v2.pkl"))
+NETWORK_REF = (mlops.active("network") or {}).get("reference_histogram")
+if mlops.verify_active("network") is False:
+    print("WARNING: network_model_v2.pkl does not match models/registry.json - the model file was changed!", flush=True)
 # خط الأساس المحلي (network_baseline.py): يتعلّم شكل ترافيك هاي الشبكة. بدونه الإنذار الكاذب عالي بشبكة جديدة
-BASELINE = {"model": network_baseline.load(), "learning": os.getenv("FOG_LEARNING_MODE", "") == "1"}
+BASELINE = {"model": network_baseline.load(), "learning": os.getenv("FOG_LEARNING_MODE", "") == "1",
+            "last_fit": None, "last_fit_note": None}
 BASELINE_LOCK = threading.Lock()
+WINDOW_DAYS = float(os.getenv("FOG_BASELINE_WINDOW_DAYS", "7"))  # نافذة متحركة: آخر 7 ايام بس
+REFIT_HOURS = float(os.getenv("FOG_BASELINE_REFIT_HOURS", "24"))  # 0 = التحديث يدوي فقط
+FEEDBACK_SHARE = 0.10  # عينات المحللين ما تتجاوز 10% من بيانات خط الأساس، حتى لو انوافق عليها
 INTEL = ThreatIntel()
-monitor = HostMonitor()
+monitor = make_monitor()
 # "low" = الموديل يشك بس الاتصال يشبه ترافيك الشبكة المعتاد. ما ينحفظ كإنذار إلا اذا طلبت
 RECORD_LOW = os.getenv("FOG_RECORD_LOW", "") == "1"
+MAX_BATCH = 1000
 
 app = FastAPI(title="FOG IDS - Network Attack Detector")
 # CORS: نقبل بس الطلبات من نفس الجهاز (localhost). لو نشرت المشروع، حدد المواقع المسموحة:
@@ -52,51 +64,56 @@ app.include_router(management_router)
 
 # ========== شكل البيانات الي نستقبلها ==========
 class ConnectionData(BaseModel):
-    src_port: int
+    """حقول Zeek conn.log. حقول DNS/HTTP/SSL اختيارية (الموديل ما يستخدمها، وما موجودة بـ conn.log)."""
+    src_port: int = 0
     dst_port: int
-    proto: str
-    service: str
-    duration: float
-    src_bytes: int
-    dst_bytes: int
-    conn_state: str
-    missed_bytes: int
-    src_pkts: int
-    src_ip_bytes: int
-    dst_pkts: int
-    dst_ip_bytes: int
-    dns_query: str
-    dns_qclass: int
-    dns_qtype: int
-    dns_rcode: int
-    dns_AA: str
-    dns_RD: str
-    dns_RA: str
-    dns_rejected: str
-    ssl_version: str
-    ssl_cipher: str
-    ssl_resumed: str
-    ssl_established: str
-    ssl_subject: str
-    ssl_issuer: str
-    http_trans_depth: str
-    http_method: str
-    http_uri: str
-    http_version: str
-    http_request_body_len: int
-    http_response_body_len: int
-    http_status_code: int
-    http_user_agent: str
-    http_orig_mime_types: str
-    http_resp_mime_types: str
-    weird_name: str
-    weird_addl: str
-    weird_notice: str
+    proto: str = Field(max_length=10)
+    service: str = Field(default="-", max_length=50)
+    duration: float = 0.0
+    src_bytes: int = 0
+    dst_bytes: int = 0
+    conn_state: str = Field(default="-", max_length=10)
+    missed_bytes: int = 0
+    src_pkts: int = 0
+    src_ip_bytes: int = 0
+    dst_pkts: int = 0
+    dst_ip_bytes: int = 0
+    dns_query: str = "-"
+    dns_qclass: int = 0
+    dns_qtype: int = 0
+    dns_rcode: int = 0
+    dns_AA: str = "-"
+    dns_RD: str = "-"
+    dns_RA: str = "-"
+    dns_rejected: str = "-"
+    ssl_version: str = "-"
+    ssl_cipher: str = "-"
+    ssl_resumed: str = "-"
+    ssl_established: str = "-"
+    ssl_subject: str = "-"
+    ssl_issuer: str = "-"
+    http_trans_depth: str = "-"
+    http_method: str = "-"
+    http_uri: str = "-"
+    http_version: str = "-"
+    http_request_body_len: int = 0
+    http_response_body_len: int = 0
+    http_status_code: int = 0
+    http_user_agent: str = "-"
+    http_orig_mime_types: str = "-"
+    http_resp_mime_types: str = "-"
+    weird_name: str = "-"
+    weird_addl: str = "-"
+    weird_notice: str = "-"
     # اختيارية: لو انرسلت، مراقب السلوك يربط اتصالات نفس الجهاز ببعض (scan, flood, C&C)
     # وتنفحص بقوائم العناوين الخبيثة
     src_ip: str | None = Field(default=None, max_length=64)
     dst_ip: str | None = Field(default=None, max_length=64)
     ts: float | None = None
+
+
+class Batch(BaseModel):
+    connections: list[ConnectionData] = Field(max_length=MAX_BATCH)
 
 
 # حدود الحجم: الرسائل الضخمة تستهلك الموديل والـ embedding (DoS)
@@ -118,84 +135,165 @@ class LearningMode(BaseModel):
     enabled: bool
 
 
+class FitRequest(BaseModel):
+    force: bool = False  # تدريب رغم وجود حوادث خطيرة مفتوحة (ينسجل بالتدقيق)
+
+
+def model_score(df):
+    X = build_features(df)
+    encoder = NETWORK["encoder"]
+    unknown = [{c: X.at[i, c] for c, known in zip(CATEGORICAL, encoder.categories_) if X.at[i, c] not in known}
+               for i in X.index]
+    X[CATEGORICAL] = encoder.transform(X[CATEGORICAL])  # القيم الجديدة تاخذ رمز "غير معروف" بدل ما تتبدل بقيمة ثانية
+    proba = NETWORK["model"].predict_proba(X)
+    classes = list(NETWORK["model"].classes_)
+    normal = classes.index("normal")
+    attack_types = [max((p, c) for p, c in zip(row, classes) if c != "normal")[1] for row in proba]
+    return 1 - proba[:, normal], attack_types, unknown
+
+
 # ========== كشف هجمات الشبكة ==========
+def analyze_connections(connections):
+    df = pd.DataFrame(connections)
+    scores, types, unknown = model_score(df)
+    baseline = BASELINE["model"]
+    anomaly = baseline.anomaly_scores(df) if baseline is not None else [None] * len(df)
+    store = storage.get_store()
+    results = []
+    for i, conn in enumerate(connections):
+        attack_probability = float(scores[i])
+        METRICS.observe_score(attack_probability)
+        ml_attack = attack_probability >= NETWORK["threshold"]
+        behavior = None
+        if conn.get("src_ip") and conn.get("ts") is not None:
+            behavior = monitor.update(conn["src_ip"], conn.get("dst_ip") or "?", conn["dst_port"], conn["ts"],
+                                      conn["dst_pkts"] > 0)
+        intel = INTEL.match_ip(conn.get("src_ip"), conn.get("dst_ip"))
+        anomalous = None if anomaly[i] is None else bool(anomaly[i] >= baseline.threshold)
+        severity = network_baseline.fuse(ml_attack, anomalous, behavior, intel)
+        # فترة التعلّم: نخزن بس الاتصالات اللي ما شك بيها اي شي، حتى المهاجم الموجود من قبل ما ينحسب "طبيعي"
+        if BASELINE["learning"] and not (ml_attack or behavior or intel):
+            store.add_baseline_sample(conn, "learning")
+        if intel:
+            prediction = "threat_intel_match"
+        elif behavior:
+            prediction = behavior["behavior"]
+        elif severity in ("medium", "high"):
+            prediction = types[i] if ml_attack else "unknown_anomaly"
+        else:
+            prediction = "normal"
+        result = {
+            "prediction": prediction,
+            "attack_probability": f"{attack_probability * 100:.2f}%",
+            "is_attack": severity in ("medium", "high"),
+            # high: دليل مؤكد او الموديل والـ baseline متفقين · medium: دليل واحد · low: الموديل يشك بس الاتصال
+            # يشبه ترافيك الشبكة المعتاد (غالباً إنذار كاذب)
+            "severity": severity,
+            "behavior_alert": behavior,
+            "threat_intel": intel or None,
+            "baseline": None if anomalous is None else {"anomalous": anomalous, "score": round(float(anomaly[i]), 4)},
+        }
+        if unknown[i]:
+            result["unknown_values"] = unknown[i]
+            result["warning"] = "بعض القيم ما شافها الموديل وقت التدريب — النتيجة ممكن تكون أقل دقة"
+        METRICS.inc("fog_network_predictions_total", {"severity": severity})
+        if severity in ("medium", "high") or (severity == "low" and RECORD_LOW):
+            result.update(store.record_alert(
+                "network", prediction, severity, conn.get("src_ip") or "unknown",
+                {"dst_ip": conn.get("dst_ip"), "dst_port": conn["dst_port"],
+                 "attack_probability": round(attack_probability, 4), "behavior": behavior, "threat_intel": intel,
+                 "baseline": result["baseline"], "connection": conn},
+                ts=conn.get("ts")))
+        results.append(result)
+    return results
+
+
 @app.post("/predict")
 def predict(data: ConnectionData, user=Depends(require("analyst"))):
-    # 1) ميزات سلوك الاتصال فقط (بدون src_port وحقول يكتبها المهاجم بنفسه)
-    connection = data.model_dump()
-    df_input = pd.DataFrame([connection])
-    X = build_features(df_input)
-    encoder = NETWORK["encoder"]
-    unknown_values = {c: X.at[0, c] for c, known in zip(CATEGORICAL, encoder.categories_) if X.at[0, c] not in known}
-    X[CATEGORICAL] = encoder.transform(X[CATEGORICAL])  # القيم الجديدة تاخذ رمز "غير معروف" بدل ما تتبدل بقيمة ثانية
+    return analyze_connections([data.model_dump()])[0]
 
-    # 2) الموديل: احتمال الهجوم = 1 - احتمال normal
-    probabilities = NETWORK["model"].predict_proba(X)[0]
-    classes = list(NETWORK["model"].classes_)
-    attack_probability = 1 - probabilities[classes.index("normal")]
-    ml_attack = bool(attack_probability >= NETWORK["threshold"])
-    attack_classes = [(p, c) for p, c in zip(probabilities, classes) if c != "normal"]
-    ml_type = max(attack_classes)[1]
 
-    # 3) مراقب السلوك (لو انرسل عنوان المصدر والوقت)
-    behavior = None
-    if data.src_ip and data.ts is not None:
-        behavior = monitor.update(data.src_ip, data.dst_ip or "?", data.dst_port, data.ts, data.dst_pkts > 0)
+@app.post("/predict/batch")
+def predict_batch(data: Batch, user=Depends(require("analyst"))):
+    """لجامع سجلات Zeek (zeek_collector.py): لحد 1000 اتصال بطلب واحد."""
+    results = analyze_connections([c.model_dump() for c in data.connections])
+    return {"count": len(results), "alerts": sum(r["is_attack"] for r in results),
+            "results": [r for r in results if r["severity"] != "none"]}
 
-    # 4) قوائم العناوين الخبيثة
-    intel = INTEL.match_ip(data.src_ip, data.dst_ip)
 
-    # 5) خط الأساس: هل الاتصال يشبه ترافيك هاي الشبكة؟
-    baseline = BASELINE["model"]
-    anomalous, anomaly_score = None, None
-    if baseline is not None:
-        anomaly_score = float(baseline.anomaly_scores(df_input)[0])
-        anomalous = anomaly_score >= baseline.threshold
-    severity = network_baseline.fuse(ml_attack, anomalous, behavior, intel)
+# ========== الأربع عيون: فحص وتطبيق "إنذار كاذب" للشبكة ==========
+def check_network_sample(payload):
+    """ترفض العينة اذا تشبه هجوم معروف: الموديل متأكد، عنوان بقائمة خبيثة، او الجهاز عنده حادثة خطيرة مفتوحة."""
+    conn = payload["connection"]
+    reasons = []
+    p = float(model_score(pd.DataFrame([conn]))[0][0])
+    if p >= 0.9:
+        reasons.append(f"the trained model is {p * 100:.0f}% sure this is an attack")
+    if INTEL.match_ip(conn.get("src_ip"), conn.get("dst_ip")):
+        reasons.append("an address is on a threat-intel list")
+    if conn.get("src_ip") and any(i["entity"] == conn["src_ip"] for i in storage.get_store().list_incidents(
+            status="open", source="network", min_severity="high")):
+        reasons.append(f"{conn['src_ip']} has an open high-severity incident")
+    return {"block": bool(reasons), "reasons": reasons, "attack_probability": round(p, 4)}
 
-    # فترة التعلّم: نخزن بس الاتصالات اللي ما شك بيها اي شي، حتى المهاجم الموجود من قبل ما ينحسب "طبيعي"
-    if BASELINE["learning"] and not (ml_attack or behavior or intel):
-        storage.get_store().add_baseline_sample(connection, "learning")
 
-    if intel:
-        prediction = "threat_intel_match"
-    elif behavior:
-        prediction = behavior["behavior"]
-    elif severity in ("medium", "high"):
-        prediction = ml_type if ml_attack else "unknown_anomaly"
-    else:
-        prediction = "normal"
-
-    result = {
-        "prediction": prediction,
-        "attack_probability": f"{attack_probability * 100:.2f}%",
-        "is_attack": severity in ("medium", "high"),
-        # high: دليل مؤكد او الموديل والـ baseline متفقين · medium: دليل واحد · low: الموديل يشك بس الاتصال
-        # يشبه ترافيك الشبكة المعتاد (غالباً إنذار كاذب)
-        "severity": severity,
-        "behavior_alert": behavior,
-        "threat_intel": intel or None,
-        "baseline": None if baseline is None else {"anomalous": bool(anomalous), "score": round(anomaly_score, 4)},
-    }
-    if unknown_values:
-        result["unknown_values"] = unknown_values
-        result["warning"] = "بعض القيم ما شافها الموديل وقت التدريب — النتيجة ممكن تكون أقل دقة"
-    if severity in ("medium", "high") or (severity == "low" and RECORD_LOW):
-        ids = storage.get_store().record_alert(
-            "network", prediction, severity, data.src_ip or "unknown",
-            {"dst_ip": data.dst_ip, "dst_port": data.dst_port, "attack_probability": round(attack_probability, 4),
-             "behavior": behavior, "threat_intel": intel, "baseline": result["baseline"], "connection": connection},
-            ts=data.ts)
-        result.update(ids)
-    return result
+management.AUTO_CHECKS["network_false_positive"] = check_network_sample
+management.APPLIERS["network_false_positive"] = lambda payload, store: store.add_baseline_sample(
+    payload["connection"], "feedback")
 
 
 # ========== خط الأساس ==========
+def open_high_incidents():
+    return storage.get_store().list_incidents(status="open", source="network", min_severity="high")
+
+
+def fit_baseline(force=False):
+    """نافذة متحركة: عينات آخر WINDOW_DAYS. يتجمد اذا اكو حادثة خطيرة مفتوحة (حتى ما يتعلّم الهجوم كطبيعي)."""
+    store = storage.get_store()
+    if open_high_incidents() and not force:
+        return None, "frozen: open high-severity network incidents - close them or use force"
+    samples = store.baseline_samples(since=time.time() - WINDOW_DAYS * 86400)
+    learned = [c for c, origin in samples if origin == "learning"]
+    feedback = [c for c, origin in samples if origin == "feedback"]
+    feedback = feedback[-max(1, int(len(learned) * FEEDBACK_SHARE)):] if feedback else []
+    rows = learned + feedback
+    if len(rows) < network_baseline.MIN_SAMPLES:
+        return None, (f"need at least {network_baseline.MIN_SAMPLES} samples in the last {WINDOW_DAYS:g} days, "
+                      f"have {len(rows)}")
+    with BASELINE_LOCK:
+        model = network_baseline.Baseline.fit(pd.DataFrame(rows))
+        model.save()
+        BASELINE["model"], BASELINE["last_fit"] = model, time.time()
+    return model, f"learned from {len(learned)} learning + {len(feedback)} approved feedback samples"
+
+
+def _maintenance():
+    """كل ساعة: مدة الاحتفاظ، تنظيف عينات خط الأساس القديمة، وتحديث خط الأساس كل REFIT_HOURS."""
+    while True:
+        time.sleep(3600)
+        try:
+            store = storage.get_store()
+            store.purge()
+            store.prune_baseline(time.time() - 2 * WINDOW_DAYS * 86400)
+            due = REFIT_HOURS > 0 and BASELINE["learning"] and (
+                BASELINE["last_fit"] is None or time.time() - BASELINE["last_fit"] > REFIT_HOURS * 3600)
+            if due:
+                _, BASELINE["last_fit_note"] = fit_baseline()
+                print(f"baseline auto-refit: {BASELINE['last_fit_note']}", flush=True)
+        except Exception as error:
+            print(f"WARNING: maintenance failed: {error}", flush=True)
+
+
+threading.Thread(target=_maintenance, daemon=True, name="fog-maintenance").start()
+
+
 @app.get("/baseline/status")
 def baseline_status(user=Depends(require("viewer"))):
     model = BASELINE["model"]
     return {"loaded": model is not None, "learned_from": getattr(model, "n_samples", 0),
             "learning_mode": BASELINE["learning"], "stored_samples": storage.get_store().count_baseline_samples(),
+            "window_days": WINDOW_DAYS, "auto_refit_hours": REFIT_HOURS, "last_fit": BASELINE["last_fit"],
+            "last_fit_note": BASELINE["last_fit_note"], "frozen": bool(open_high_incidents()),
             "min_samples": network_baseline.MIN_SAMPLES}
 
 
@@ -206,17 +304,12 @@ def baseline_learning(data: LearningMode, user=Depends(require("admin"))):
 
 
 @app.post("/baseline/fit")
-def baseline_fit(user=Depends(require("admin"))):
-    """يتعلّم من عينات فترة التعلّم + الاتصالات اللي علّمها المحلل false_positive."""
-    samples = storage.get_store().baseline_samples()
-    if len(samples) < network_baseline.MIN_SAMPLES:
-        raise HTTPException(400, f"need at least {network_baseline.MIN_SAMPLES} samples, have {len(samples)}. "
-                                 "Turn on learning mode and send normal traffic to /predict first.")
-    with BASELINE_LOCK:
-        model = network_baseline.Baseline.fit(pd.DataFrame(samples))
-        model.save()
-        BASELINE["model"] = model
-    return {"learned_from": model.n_samples, "threshold": round(model.threshold, 4)}
+def baseline_fit(data: FitRequest | None = None, user=Depends(require("admin"))):
+    model, note = fit_baseline(force=bool(data and data.force))
+    if model is None:
+        raise HTTPException(409 if note.startswith("frozen") else 400, note)
+    BASELINE["last_fit_note"] = note
+    return {"learned_from": model.n_samples, "threshold": round(model.threshold, 4), "note": note}
 
 
 @app.get("/threat-intel/status")
@@ -230,6 +323,7 @@ def threat_intel_status(user=Depends(require("viewer"))):
 def chat(data: ChatRequest, user=Depends(require("analyst"))):
     history = [{"role": item.role, "content": item.content} for item in data.history]
     result = guarded_chat(data.message, history, ask_ollama, PROTECTED_SECRETS)
+    METRICS.inc("fog_guard_chats_total", {"blocked": str(result["blocked"]).lower()})
     if result["blocked"]:
         out = result.get("output_scan") or {}
         # الحظر اما على رسالة المستخدم او على رد الموديل (تسريب سر / قبول جيلبريك)
@@ -243,7 +337,9 @@ def chat(data: ChatRequest, user=Depends(require("analyst"))):
 # ========== LLM Guard: فحص النص/الهجوم ==========
 @app.post("/scan")
 def scan_prompt(data: ScanRequest, user=Depends(require("analyst"))):
-    return scan(data.prompt)
+    result = scan(data.prompt)
+    METRICS.inc("fog_guard_scans_total", {"verdict": result["verdict"]})
+    return result
 
 
 @app.get("/redteam/cases")
@@ -265,14 +361,26 @@ def redteam_live(user=Depends(require("viewer"))):
     return {"live": live, "updated": os.path.getmtime(path)}
 
 
-# ========== الواجهة ==========
+# ========== المراقبة ==========
+@app.get("/metrics", response_class=PlainTextResponse)
+def metrics(user=Depends(require("viewer"))):
+    """Prometheus: حط مفتاح viewer بـ bearer_token بإعدادات scrape."""
+    return METRICS.render(NETWORK_REF)
+
+
+# ========== الواجهات ==========
 @app.get("/ui")
 def ui():
     return FileResponse(os.path.join(HERE, "ui", "index.html"))
 
 
+@app.get("/soc")
+def soc():
+    return FileResponse(os.path.join(HERE, "ui", "soc.html"))
+
+
 # ========== نقطة فحص بسيطة ==========
 @app.get("/")
 def home():
-    return {"status": "Server is running ✅", "ui": "/ui", "secrets_configured": bool(PROTECTED_SECRETS),
+    return {"status": "Server is running ✅", "ui": "/ui", "soc": "/soc", "secrets_configured": bool(PROTECTED_SECRETS),
             "baseline_loaded": BASELINE["model"] is not None}

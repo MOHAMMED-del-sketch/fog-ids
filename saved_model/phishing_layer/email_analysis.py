@@ -14,8 +14,10 @@
 """
 import email
 import email.policy
+import functools
 import html
 import ipaddress
+import os
 import re
 import urllib.parse
 from email.utils import getaddresses, parseaddr
@@ -93,15 +95,20 @@ def skeleton(text):
 
 
 def _distance(a, b):
+    """مسافة Damerau (OSA): تبديل حرفين متجاورين = تعديل واحد (ogogle، fedxe)."""
     if abs(len(a) - len(b)) > 2:
         return 3
-    prev = list(range(len(b) + 1))
-    for i, ca in enumerate(a, 1):
-        cur = [i]
-        for j, cb in enumerate(b, 1):
-            cur.append(min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (ca != cb)))
-        prev = cur
-    return prev[-1]
+    d = [[0] * (len(b) + 1) for _ in range(len(a) + 1)]
+    for i in range(len(a) + 1):
+        d[i][0] = i
+    for j in range(len(b) + 1):
+        d[0][j] = j
+    for i in range(1, len(a) + 1):
+        for j in range(1, len(b) + 1):
+            d[i][j] = min(d[i - 1][j] + 1, d[i][j - 1] + 1, d[i - 1][j - 1] + (a[i - 1] != b[j - 1]))
+            if i > 1 and j > 1 and a[i - 1] == b[j - 2] and a[i - 2] == b[j - 1]:
+                d[i][j] = min(d[i][j], d[i - 2][j - 2] + 1)
+    return d[-1][-1]
 
 
 def is_official(domain, brand):
@@ -115,28 +122,80 @@ def is_official(domain, brand):
     return _label(domain) == brand and (len(suffix) == 2 or suffix.split(".")[0] in SECOND_LEVEL)
 
 
+TRANCO = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "tranco", "top-1m.csv")
+POPULAR_ALLOW = 100_000  # أشهر 100 ألف موقع (Tranco) سليمة بالتعريف: ما نحسبها انتحال
+# كلمات يلصقها المنتحل بالعلامة (combosquatting): binanceonline, paypalsecure, appleid-verify
+COMBO_WORDS = ("online", "login", "logon", "signin", "secure", "security", "support", "verify", "verification",
+               "account", "accounts", "update", "service", "services", "help", "helpdesk", "center", "centre",
+               "portal", "web", "app", "id", "auth", "alert", "alerts", "billing", "payment", "pay", "wallet",
+               "refund", "unlock", "confirm", "customer", "care", "team", "official", "iq", "sa", "ae")
+
+
+@functools.lru_cache(maxsize=1)
+def popular():
+    """أشهر 100 ألف دومين من Tranco (قائمة سماح). جربنا نحمي أشهر 500 علامة كمان، وزاد الغلط 5 أضعاف
+    (weather, discord, icloud...)، فالحماية بالقائمة اليدوية بس."""
+    if not os.path.exists(TRANCO):
+        return frozenset()
+    allow = set()
+    with open(TRANCO, encoding="utf-8") as f:
+        for line in f:
+            if line.startswith("#"):
+                continue
+            rank, _, domain = line.strip().partition(",")
+            if not rank.isdigit() or int(rank) > POPULAR_ALLOW:
+                break
+            allow.add(registrable(domain))
+    return frozenset(allow)
+
+
+@functools.lru_cache(maxsize=1)
+def _brand_names():
+    """{اسم للمقارنة: العلامة}: اسم العلامة + اسم دومينها الرسمي (alrajhi و alrajhibank)."""
+    names = {}
+    for brand, official in BRANDS.items():
+        names.setdefault(skeleton(brand), (brand, True))
+        for d in official:
+            sk = skeleton(registrable(d).split(".")[0])
+            # اسم الدومين الرسمي: تقريب الأخطاء بس للأسماء الطويلة (alrajhibank)، لأن القصيرة مثل icloud و gmail
+            # قريبة من كلمات عادية (cloud، email) وتجيب إنذار كاذب
+            names.setdefault(sk, (brand, len(sk) >= 8))
+    return {sk: v for sk, v in names.items() if len(sk) >= 4}
+
+
+def _tokens(domain):
+    """paypal-secure.login.example.com -> ["paypal", "secure", "login", "example"] (بدون الامتداد)."""
+    reg = registrable(domain)
+    host = domain[: -len(reg)].strip(".").split(".") if domain.endswith(reg) and domain != reg else []
+    return [t for part in host + [reg.split(".")[0]] for t in re.split(r"[-_]", part) if t]
+
+
 def lookalike(domain):
-    """يرجع (العلامة, السبب) لو الدومين ينتحل علامة معروفة وهو مو دومينها."""
+    """يرجع (العلامة, السبب) لو الدومين ينتحل علامة معروفة وهو مو دومينها.
+    المقارنة على كلمات الدومين كاملة (مو اي جزء من النص): apple-support-login.com انتحال،
+    لكن applebees.com لا، لأن applebees كلمة ثانية مو apple."""
     if not domain:
         return None
     domain = domain.lower().strip(".")
-    label = _label(domain)
-    sk = skeleton(label)
-    for brand in BRANDS:
-        if is_official(domain, brand):
-            return None
-    for brand in BRANDS:
-        b = skeleton(brand)
-        if len(b) < 4:
-            continue  # أسماء قصيرة مثل stc/fib تطابق كلمات عادية كثيرة
-        if sk == b:
+    if registrable(domain) in popular() or any(is_official(domain, b) for b in BRANDS):
+        return None
+    label_sk = skeleton(_label(domain))
+    token_sks = [skeleton(t) for t in _tokens(domain)]
+    for b, (brand, fuzzy) in _brand_names().items():
+        close = (2 if len(b) >= 8 else 1 if len(b) >= 5 else 0) if fuzzy else 0  # أسماء قصيرة: تطابق تام بس
+        if label_sk == b:
             return brand, "homoglyph/typo of the brand name"
-        if len(b) >= 5 and _distance(sk, b) <= (2 if len(b) >= 8 else 1):
+        if close and _distance(label_sk, b) <= close:
             return brand, "one or two letters away from the brand name"
-        if b in sk:
-            return brand, "brand name inside another domain"
-        if b in skeleton(domain.rsplit(".", 1)[0]).replace(".", ""):
-            return brand, "brand name used as a subdomain"
+        for t in token_sks:
+            if t == b:
+                return brand, "brand name used inside another domain"
+            if close and len(t) >= 5 and _distance(t, b) <= close:
+                return brand, "misspelled brand name inside another domain"
+            # العلامة ملصوقة بكلمة تصيد معروفة: binanceonline، لكن مو applebees
+            if len(b) >= 5 and t != b and (t.startswith(b) and t[len(b):] in COMBO_WORDS
+                                           or t.endswith(b) and t[:-len(b)] in COMBO_WORDS):
+                return brand, "brand name glued to a phishing word"
     return None
 
 

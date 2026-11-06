@@ -1,0 +1,103 @@
+{
+ "network": [
+  {
+   "version": 1,
+   "file": "network_model_v2.pkl",
+   "archive": "models\\archive\\network-v1.pkl",
+   "sha256": "0ed521101b748afd20b91fd9a6a82c3158c294c81353c41a41329784982571a4",
+   "trained_at": "2026-11-06T23:02:58.996080+00:00",
+   "metrics": {
+    "threshold": 0.36476052637380685,
+    "iot23_holdout_recall": 0.935,
+    "iot23_holdout_false_alarms": 0.818
+   },
+   "data_sources": [
+    "TON_IoT",
+    "IoT-23"
+   ],
+   "notes": "registered after training (metrics from the training log)",
+   "reference_histogram": [
+    0.157891,
+    0.002782,
+    0.00149,
+    0.000879,
+    0.000485,
+    0.001723,
+    0.000395,
+    0.000323,
+    0.000843,
+    0.83319
+   ],
+   "active": true
+  }
+ ],
+ "phishing": [
+  {
+   "version": 1,
+   "file": "phishing_layer\\phishing_model_v3.pkl",
+   "archive": "models\\archive\\phishing-v1.pkl",
+   "sha256": "3a28d7c408d87ceb0620a31ae3dfc3ac650cdeb62a6217d471f0d6654e2b5d5a",
+   "trained_at": "2026-11-06T23:02:59.013969+00:00",
+   "metrics": {
+    "en_random_acc": 0.982,
+    "en_unseen_sources_acc": 0.834,
+    "ar_tasmco_acc": 0.862
+   },
+   "data_sources": [
+    "naserabdullahalam/phishing-email-dataset",
+    "uci sms",
+    "bacartaleb arabic",
+    "tasmco"
+   ],
+   "notes": "",
+   "reference_histogram": null,
+   "active": true
+  }
+ ],
+ "prompt_classifier": [
+  {
+   "version": 1,
+   "file": "prompt_classifier.pkl",
+   "archive": "models\\archive\\prompt_classifier-v1.pkl",
+   "sha256": "3e44d98bbccb03fa111fbaf87af27a3a4d6d09694a77b467a78d598a2f8db461",
+   "trained_at": "2026-11-06T23:02:59.020664+00:00",
+   "metrics": {
+    "threshold": 0.9213280081748962,
+    "danitw_flagged": 0.703,
+    "regular_false_positive": 0.052,
+    "roleplay_false_positive": 0.002
+   },
+   "data_sources": [
+    "deepset",
+    "verazuo/jailbreak_llms",
+    "awesome-chatgpt-prompts"
+   ],
+   "notes": "",
+   "reference_histogram": null,
+   "active": false
+  },
+  {
+   "version": 2,
+   "file": "prompt_classifier.pkl",
+   "archive": "models\\archive\\prompt_classifier-v2.pkl",
+   "sha256": "315b702844f8462612b7e4c0775657a98904d28ec5cfd55dacb41811c196aeaf",
+   "trained_at": "2026-11-06T23:10:49.595439+00:00",
+   "metrics": {
+    "threshold": 0.9103801846504211,
+    "danitw_flagged": 0.734375,
+    "regular_false_positive": 0.05410821643286573,
+    "roleplay_false_positive": 0.0017271157167530224
+   },
+   "data_sources": [
+    "deepset/prompt-injections",
+    "verazuo/jailbreak_llms",
+    "f/awesome-chatgpt-prompts",
+    "CASES",
+    "benign_tasks"
+   ],
+   "notes": "embeddings: bge-m3",
+   "reference_histogram": null,
+   "active": true
+  }
+ ]
+}

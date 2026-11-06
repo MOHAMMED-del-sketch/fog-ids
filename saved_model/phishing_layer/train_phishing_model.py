@@ -132,7 +132,14 @@ def main():
         "en": english_model().fit(en_all["clean"], en_all["label"]),
         "ar": arabic_model().fit(ar_all["clean"], ar_all["label"]),
     }
-    joblib.dump(final, os.path.join(HERE, "phishing_model_v3.pkl"), compress=3)
+    path = os.path.join(HERE, "phishing_model_v3.pkl")
+    joblib.dump(final, path, compress=3)
+    import sys
+    sys.path.insert(0, os.path.dirname(HERE))
+    import mlops
+    mlops.record("phishing", path, {"reports_used": len(reports)},
+                 ["naserabdullahalam/phishing-email-dataset", "uciml/sms-spam-collection-dataset",
+                  "bacartaleb/arabic-phishing-and-legitimate-emails", "tasmco/smishing-dataset", "approved reports"])
 
     # نحفظ قسم الاختبار حتى نقارن الموديل القديم عليه
     en_te[["text", "label"]].to_csv(os.path.join(DATA, "en_test_split.csv"), index=False)

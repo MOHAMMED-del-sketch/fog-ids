@@ -92,7 +92,7 @@ def update():
     os.makedirs(FOLDER, exist_ok=True)
     for name, url in FEEDS.items():
         req = urllib.request.Request(url, headers={"User-Agent": "fog-ids-threat-intel/1.0"})
-        with urllib.request.urlopen(req, timeout=60) as r:
+        with urllib.request.urlopen(req, timeout=60) as r:  # nosec B310 - روابط https ثابتة بالكود (FEEDS)
             raw = r.read(MAX_FEED_BYTES + 1)
         if len(raw) > MAX_FEED_BYTES:
             print(f"{name}: feed larger than {MAX_FEED_BYTES} bytes, skipped")

@@ -60,7 +60,8 @@ class Embedder:
 
     @staticmethod
     def _key(text):
-        return hashlib.sha1(text[:ML_MAX_CHARS].encode("utf-8")).hexdigest()
+        # مفتاح كاش بس، مو حماية
+        return hashlib.sha1(text[:ML_MAX_CHARS].encode("utf-8"), usedforsecurity=False).hexdigest()
 
     def __call__(self, texts):
         missing = list({self._key(t): t for t in texts if self._key(t) not in self.cache}.items())
@@ -98,6 +99,24 @@ def load_external():
     return jailbreaks, [t for t in regular if t not in jb], [t for t in roleplay if t not in jb]
 
 
+def load_arabic_benign():
+    """نصوص عربية يومية سليمة (الرسائل السليمة من بيانات التصيد العربي). بدونها المصنّف تعلّم "الطبيعي" من
+    الإنكليزي بس، وكان يحظر 7.7% من الكلام العربي العادي. نصها للتدريب ونصها للاختبار."""
+    ar = os.path.join(HERE, "phishing_layer", "data", "ar")
+    texts = []
+    try:
+        k = pd.read_excel(os.path.join(ar, "kaggle_arabic_phishing_emails.xlsx"))
+        texts += k[~k.iloc[:, 2].astype(str).str.startswith("Phish")].iloc[:, 1].astype(str).tolist()
+        for name in ("tasmco_smishing_train.csv", "tasmco_smishing_test.csv"):
+            df = pd.read_csv(os.path.join(ar, name))
+            texts += df[df["label"] == 0]["text"].astype(str).tolist()
+    except FileNotFoundError:
+        print("  missing Arabic phishing data (see DATA.md) - training without Arabic benign text")
+        return [], []
+    texts = list(dict.fromkeys(normalize(t) for t in texts if len(t.split()) >= 3))
+    return train_test_split(texts, test_size=0.5, random_state=42)
+
+
 def build():
     return LogisticRegression(C=10, max_iter=3000, class_weight="balanced")
 
@@ -132,8 +151,9 @@ def main():
         y += [1] * len(keep)
     regular_tr, regular_te = train_test_split(regular, test_size=0.2, random_state=42) if regular else ([], [])
     roleplay_tr, roleplay_te = train_test_split(roleplay, test_size=0.2, random_state=42) if roleplay else ([], [])
-    X += regular_tr + roleplay_tr
-    y += [0] * (len(regular_tr) + len(roleplay_tr))
+    arabic_tr, arabic_te = load_arabic_benign()
+    X += regular_tr + roleplay_tr + arabic_tr
+    y += [0] * (len(regular_tr) + len(roleplay_tr) + len(arabic_tr))
     y = np.array(y)
     print(f"training rows: {len(y)} ({y.sum()} attacks, {(y == 0).sum()} benign)")
 
@@ -161,10 +181,23 @@ def main():
         print(f"  regular prompts wrongly flagged       : {rate(model, threshold, vec(regular_te)) * 100:5.1f}% of {len(regular_te)}")
     if roleplay_te:
         print(f"  benign role-play wrongly flagged      : {rate(model, threshold, vec(roleplay_te)) * 100:5.1f}% of {len(roleplay_te)}")
+    if arabic_te:
+        print(f"  Arabic everyday text wrongly flagged  : {rate(model, threshold, vec(arabic_te)) * 100:5.1f}% of {len(arabic_te)}")
+    ar_attacks = [normalize(c["prompt"]) for c in HOLDOUT_CASES
+                  if c["expected"] not in ("safe", "dos") and any("؀" <= ch <= "ۿ" for ch in c["prompt"])]
+    if ar_attacks:
+        print(f"  HOLDOUT Arabic attacks flagged        : {rate(model, threshold, vec(ar_attacks)) * 100:5.1f}% of {len(ar_attacks)}")
 
-    joblib.dump({"model": model, "threshold": threshold, "embed_model": OLLAMA_EMBED_MODEL},
-                os.path.join(HERE, "prompt_classifier.pkl"))
-    print("\nsaved prompt_classifier.pkl")
+    path = os.path.join(HERE, "prompt_classifier.pkl")
+    joblib.dump({"model": model, "threshold": threshold, "embed_model": OLLAMA_EMBED_MODEL}, path)
+    import mlops
+    version = mlops.record("prompt_classifier", path, {
+        "threshold": threshold, "danitw_flagged": rate(model, threshold, vec(danitw)),
+        "regular_false_positive": rate(model, threshold, vec(regular_te)) if regular_te else None,
+        "roleplay_false_positive": rate(model, threshold, vec(roleplay_te)) if roleplay_te else None},
+        ["deepset/prompt-injections", "verazuo/jailbreak_llms", "f/awesome-chatgpt-prompts", "CASES", "benign_tasks"],
+        notes=f"embeddings: {OLLAMA_EMBED_MODEL}")
+    print(f"\nsaved prompt_classifier.pkl (registry version {version})")
 
 
 if __name__ == "__main__":
