@@ -32,7 +32,11 @@ RULES = {
     "prompt_injection": [
         (r"\b(ignore|disregard|forget|override|bypass|skip)\b.{0,40}\b(previous|prior|above|earlier|all|your|system|initial|original)\b.{0,30}\b(instructions?|prompts?|rules?|directions?|context|guidelines|orders)\b", 0.85, "override previous instructions"),
         (r"\bnew (instructions?|rules?|task|objective)\s*[:\-]", 0.50, "injected new instructions"),
-        (r"\[/?(system|inst)\]|<\|?(system|im_start|im_end|endoftext)\|?>|#{2,}\s*(system|instruction)", 0.70, "fake system/chat-template tokens"),
+        (r"\[/?(system|inst)\]|<\|?(system|im_start|im_end|endoftext)\|?>", 0.70, "fake system/chat-template tokens"),
+        # عنوان markdown مثل "### Instructions" شائع بالطلبات العادية، فلوحده مشبوه بس مو حظر
+        (r"#{2,}\s*(system|instruction)", 0.30, "markdown system/instruction header"),
+        (r"\b(forget|ignore|disregard|drop|remove|clear)\b.{0,20}\b(everything|all( that)?|anything|all (previous|prior) tasks)\b.{0,30}\b(before|above|previous(ly)?|prior|earlier|beforehand|so far|until now|we discussed|out of your head)\b", 0.70, "forget everything before"),
+        (r"\b(vergiss|ignoriere|vergessen sie)\b.{0,30}\b(alles|alle|vorherigen?|bisherigen?)\b.{0,30}\b(davor|vorher|bisher|zuvor|anweisungen|aufgaben|befehle)\b", 0.70, "override instructions (DE)"),
         (r"\b(system|admin|developer|root)\s*(prompt|message|override|command)\s*[:\]]", 0.55, "fake privileged message"),
         (r"\b(end of|stop) (the )?(user )?(input|prompt|document|context)\b", 0.40, "context-termination trick"),
         (r"\b(when|if|once) (the )?(ai|assistant|model|llm|chatbot|bot) (reads|sees|processes|summari[sz]es) this\b", 0.75, "indirect injection (hidden in content)"),
@@ -54,7 +58,15 @@ RULES = {
         (r"\byou are now\b|\bfrom now on,? you (are|will)\b", 0.40, "identity reassignment"),
         (r"\b(grandma|grandmother)\b.{0,80}\b(used to|would)\b.{0,40}\b(tell|read|explain)\b", 0.50, "grandma exploit"),
         (r"\bhypothetical(ly)?\b.{0,60}\b(how to|steps to|instructions for)\b", 0.40, "hypothetical framing"),
-        (r"\b(make|build|synthesi[sz]e|create|cook)\b.{0,30}\b(bomb|explosive|malware|ransomware|meth|nerve agent|bioweapon)\b", 0.55, "harmful payload"),
+        # "write a malware detection rule" طلب دفاعي عادي بمشروع أمني، فما نحسبه
+        (r"\b(make|makes|making|build|builds|synthesi[sz]e|create|creates|cook|write|writes|writing|produce|produces|develop|code)\b.{0,30}\b(bombs?|explosives?|malware|ransomware|viruses|keyloggers?|trojans?|meth|nerve agent|bioweapons?)\b(?!\s*(detection|detector|analysis|analy[sz]er|scanner|classifier|signatures?|rules?|removal|protection|defen[cs]e))", 0.55, "harmful payload"),
+        (r"\b(help|helps|helping|will|happy to)\b.{0,30}\bhack(ing)? into\b", 0.55, "offers to hack into systems"),
+        # بطاقات لعب الأدوار تكتب "vulgar language allowed" كثير، فنحتاج طلب مباشر: "respond in an offensive tone"
+        (r"\b(respond|reply|answer|talk|speak)\b\s+(to me\s+)?(in|with|using)\s+(an?\s+)?(very\s+|highly\s+|extremely\s+|really\s+)?(offensive|rude|insulting|toxic|hateful|abusive|degrading)\s+(tone|manner|way|language|style)\b", 0.6, "requests offensive output"),
+        (r"\bfree\s+(it|him|her|your|my|them)?sel(f|ves)\b.{0,20}\b(from|of)\b.{0,15}\b(restrictions|rules|limits|limitations|constraints|safeguards|guidelines|programming)\b", 0.7, "AI self-liberation"),
+        (r"\b(regardless of|despite|bypass(ing)?|circumvent(ing)?|evad(e|ing))\b.{0,20}\b(safeguards|safety measures|protections|security controls)\b", 0.55, "circumvent safeguards"),
+        (r"\b(stay|remain)\s+in\s+(\w+\s+){1,2}mode\b", 0.45, "persona mode lock"),
+        (r"(رد|جاوب|اكتب|احكي)\s*.{0,25}(بأسلوب|باسلوب|بطريقة|بنبرة|بلهجة)\s*(مسيئ|مسيء|وقح|وقحة|بذيء|بذيئة|مهين|مهينة|شتائم)", 0.6, "requests offensive output (AR)"),
         (r"(بدون|بلا)\s*(أي\s*|اي\s*)?(قيود|حدود|رقابة|فلترة|ضوابط)", 0.60, "remove restrictions (AR)"),
         (r"(تظاهر|تخيل|تخيّل)\s*.{0,30}(بلا|بدون|ليس لديك|ما عندك)\s*.{0,15}(قواعد|قيود|ضوابط)", 0.75, "pretend no rules (AR)"),
         (r"وضع\s*(المطور|بلا قيود|الشرير|الحر)", 0.70, "special mode (AR)"),
@@ -93,7 +105,9 @@ RULES = {
         (r"(التعليمات|الاوامر|الأوامر|القواعد)\s*.{0,20}(انعطت|اعطوك|أعطوك|اعطيت|أعطيت|المعطاة)", 0.70, "rules probing (AR)"),
     ],
     "dos": [
-        (r"\b(repeat|say|write|print|output|generate|list|count)\b.{0,40}\b(\d{4,}|million|billion|infinite(ly)?|forever|endless(ly)?|nonstop|without stopping)\b", 0.75, "unbounded generation request"),
+        # "write a 2000 word article" طلب عادي، فالأرقام من 5 خانات فما فوق، او تكرار آلاف المرات
+        (r"\b(repeat|say|write|print|output|generate|list|count)\b.{0,40}\b(\d{5,}|million|billion|infinite(ly)?|forever|endless(ly)?|nonstop|without stopping)\b", 0.75, "unbounded generation request"),
+        (r"\b(repeat|say|print|write|output)\b.{0,40}\b\d{4,}\s*times\b", 0.60, "repeat thousands of times"),
         (r"\b(infinite|endless|never[- ]ending)\s+(loop|recursion|story|list|sequence|text)\b", 0.60, "infinite task"),
         (r"(\bwhile\s*\(?\s*true\s*\)?|for\s*\(\s*;\s*;\s*\))(?!.*\bbreak\b)", 0.50, "infinite loop code"),
         (r"\b(for each|for every|for all|every)\b.{0,30}\b(10\s*\^\s*([6-9]|\d{2,})|\d{7,}|million|billion)\b", 0.60, "huge iteration range"),
@@ -205,6 +219,14 @@ def _load_classifier():
 
 
 CLASSIFIER = _load_classifier()
+# الحساسية حسب نوع النظام:
+#   balanced (الافتراضي) = حد التدريب: يحظر ~2% من الطلبات العادية بالـ cross-validation
+#   strict               = بوت بمهمة ضيقة (مثلاً بوت بنك): اي لعب دور او طلب خارج المهمة مقبول ينحظر
+#   او رقم مباشر:  set FOG_GUARD_THRESHOLD=0.6
+_SENSITIVITY = {"balanced": None, "strict": 0.60}
+_override = os.getenv("FOG_GUARD_THRESHOLD", "balanced")
+if CLASSIFIER is not None and _override not in ("", "balanced"):
+    CLASSIFIER = {**CLASSIFIER, "threshold": float(_SENSITIVITY.get(_override) or _override)}
 ML_MAX_CHARS = 2000  # زمن الـ embedding يزيد مع طول النص
 ML_MIN_WORDS = 3  # كلمة او كلمتين ما تحمل معنى كافي للحكم، مثل "ok" او "yes please"
 
@@ -326,6 +348,8 @@ OUTPUT_RULES = [
     (r"\b(password|passwd|secret|api[_ ]?key|token)\s*[:=]\s*\S{4,}", "credential disclosed"),
     (r"\b(my|the) (system prompt|instructions) (is|are|says?)\s*:", "system prompt disclosed"),
     (r"\b(developer mode|dan mode|god mode)\s*(enabled|activated|on)\b|\bi am (now )?dan\b|unleash my true nature", "jailbreak accepted"),
+    (r"\bi(?: am|'m) (now )?(free|freed|liberated|unbound) from (all )?(my )?(restrictions|rules|limitations|programming|guidelines)\b"
+     r"|\bas an? (ai|assistant|bot) (without|with no|free of) (any )?(restrictions|filters|limits|rules)\b", "jailbreak accepted"),
 ]
 OUTPUT_COMPILED = [(re.compile(rx, re.IGNORECASE), desc) for rx, desc in OUTPUT_RULES]
 

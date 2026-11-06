@@ -55,6 +55,22 @@ def load_arabic():
     return k.drop_duplicates("text"), train, test
 
 
+def load_reports():
+    """بلاغات الموظفين ورأي المحلل (من /report و /alerts/{id}/feedback) بقاعدة البيانات."""
+    import sys
+    sys.path.insert(0, os.path.dirname(HERE))
+    try:
+        import storage
+        rows = storage.get_store().list_reports(limit=1_000_000)
+    except Exception as error:
+        print(f"no reports loaded: {error}")
+        return pd.DataFrame(columns=["text", "label", "source"])
+    df = pd.DataFrame({"text": [f"{r['subject']} {r['body']}" for r in rows],
+                       "label": [int(r["label"] == "phishing") for r in rows], "source": "reports"})
+    print(f"reports from users/analysts: {len(df)}")
+    return df
+
+
 def english_model():
     return make_pipeline(
         make_union(
@@ -106,11 +122,15 @@ def main():
     report("AR kaggle emails 20% test", k_te["label"], ar_model.predict(k_te["clean"]))
     report("AR tasmco SMS official test", ar_test["label"], ar_model.predict(ar_test["clean"]))
 
-    # الموديل النهائي يتدرب على كل البيانات
+    # الموديل النهائي يتدرب على كل البيانات + البلاغات (كل بلاغ يروح للغة مالته)
+    reports = load_reports()
+    reports["clean"] = reports["text"].map(clean_text)
+    rep_ar = reports[reports["text"].map(is_arabic)]
+    en_all = pd.concat([en, reports.drop(rep_ar.index)])
+    ar_all = pd.concat([ar_k, ar_train, ar_test, rep_ar])
     final = {
-        "en": english_model().fit(en["clean"], en["label"]),
-        "ar": arabic_model().fit(pd.concat([ar_k, ar_train, ar_test])["clean"],
-                                 pd.concat([ar_k, ar_train, ar_test])["label"]),
+        "en": english_model().fit(en_all["clean"], en_all["label"]),
+        "ar": arabic_model().fit(ar_all["clean"], ar_all["label"]),
     }
     joblib.dump(final, os.path.join(HERE, "phishing_model_v3.pkl"), compress=3)
 

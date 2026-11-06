@@ -1,0 +1,77 @@
+# تشغيل كل النظام بأمر واحد:
+#   1) انسخ .env.example الى .env وغيّر كلمات السر
+#   2) docker compose up -d --build
+#   3) docker compose exec api python manage.py create-user admin admin
+# الواجهة: http://localhost:8000/ui   · كشف التصيد: http://localhost:8001/docs
+services:
+  api:
+    build: .
+    command: ["python", "run_server.py", "api"]
+    ports: ["8000:8000"]
+    env_file: .env
+    environment:
+      FOG_DATABASE_URL: postgresql+psycopg://fog:${POSTGRES_PASSWORD}@postgres:5432/fog
+      FOG_REDIS_URL: redis://redis:6379/0
+      OLLAMA_BASE_URL: http://ollama:11434
+      FOG_ALERT_LOG: /data/alerts.jsonl          # ECS JSON lines: وجّه Filebeat / Splunk forwarder عليه
+      FOG_BASELINE_PATH: /data/network_baseline.pkl
+      FOG_REQUIRE_AUTH: "1"
+    volumes: ["fog-data:/data", "./saved_model/threat_intel:/app/threat_intel"]
+    depends_on:
+      postgres: {condition: service_healthy}
+      redis: {condition: service_started}
+    restart: unless-stopped
+
+  phishing:
+    build: .
+    command: ["python", "run_server.py", "phishing"]
+    ports: ["8001:8001"]
+    env_file: .env
+    environment:
+      FOG_PORT: "8001"
+      FOG_DATABASE_URL: postgresql+psycopg://fog:${POSTGRES_PASSWORD}@postgres:5432/fog
+      FOG_REDIS_URL: redis://redis:6379/0
+      OLLAMA_BASE_URL: http://ollama:11434
+      FOG_ALERT_LOG: /data/alerts.jsonl
+      FOG_REQUIRE_AUTH: "1"
+    volumes: ["fog-data:/data", "./saved_model/threat_intel:/app/threat_intel"]
+    depends_on:
+      postgres: {condition: service_healthy}
+      redis: {condition: service_started}
+    restart: unless-stopped
+
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: fog
+      POSTGRES_DB: fog
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+    volumes: ["pg-data:/var/lib/postgresql/data"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U fog"]
+      interval: 5s
+      retries: 10
+    restart: unless-stopped
+
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    restart: unless-stopped
+
+  ollama:
+    image: ollama/ollama:latest
+    volumes: ["ollama-models:/root/.ollama"]
+    restart: unless-stopped
+
+  # يحمّل موديلات Ollama مرة وحدة (llama3.2 للمحادثة، bge-m3 لمصنّف المعنى)
+  ollama-pull:
+    image: ollama/ollama:latest
+    environment: {OLLAMA_HOST: "http://ollama:11434"}
+    entrypoint: ["sh", "-c", "sleep 5 && ollama pull llama3.2 && ollama pull bge-m3"]
+    depends_on: [ollama]
+    restart: "no"
+
+volumes:
+  fog-data:
+  pg-data:
+  ollama-models:

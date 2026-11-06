@@ -1,0 +1,14 @@
+.git
+.claude
+**/__pycache__
+**/.ipynb_checkpoints
+**/*.ipynb
+**/*.db
+**/.env
+saved_model/certs
+saved_model/train_test_network.csv
+saved_model/network_data
+saved_model/phishing_layer/data
+saved_model/guard_data/external
+saved_model/garak_runs
+saved_model/model_type.pkl

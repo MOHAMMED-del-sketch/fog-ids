@@ -1,6 +1,20 @@
-fastapi
-uvicorn
-pandas
-scikit-learn
-joblib
-pyarrow
+# الموديلات محفوظة بـ joblib: لازم نفس نسخة scikit-learn و numpy اللي تدربت بيها، وإلا التحميل يفشل او يغلط
+scikit-learn==1.9.0
+numpy==2.4.6
+pandas==3.0.3
+joblib==1.5.3
+pyarrow==23.0.1
+openpyxl==3.1.5
+
+fastapi==0.142.2
+uvicorn[standard]==0.40.0
+pydantic==2.13.4
+
+# قاعدة البيانات: SQLite مدمج؛ psycopg لـ PostgreSQL
+sqlalchemy==2.0.51
+psycopg[binary]>=3.2,<4
+
+# الأمان: شهادات HTTPS، تحقق SSO (OIDC/JWT)، عداد الطلبات المشترك
+cryptography==49.0.0
+pyjwt[crypto]==2.13.0
+redis>=5,<7
