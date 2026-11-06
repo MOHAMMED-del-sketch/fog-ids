@@ -1,0 +1,52 @@
+import json
+import os
+from urllib.error import HTTPError, URLError
+from urllib.request import Request, urlopen
+
+from fastapi import HTTPException
+
+
+# 127.0.0.1 مو localhost: ويندوز يجرب IPv6 اول ويضيع ثانيتين بكل طلب
+OLLAMA_BASE_URL = os.getenv("OLLAMA_BASE_URL", "http://127.0.0.1:11434").rstrip("/")
+OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "llama3.2")
+OLLAMA_EMBED_MODEL = os.getenv("OLLAMA_EMBED_MODEL", "bge-m3")
+
+
+def embed(texts: list[str]) -> list[list[float]]:
+    """يحوّل النصوص لمتجهات تمثل معناها. يرمي استثناء لو Ollama او الموديل غير متوفر."""
+    request = Request(
+        f"{OLLAMA_BASE_URL}/api/embed",
+        data=json.dumps({"model": OLLAMA_EMBED_MODEL, "input": texts}).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with urlopen(request, timeout=120) as response:
+        return json.loads(response.read().decode("utf-8"))["embeddings"]
+
+
+def ask_ollama(messages: list[dict[str, str]]) -> str:
+    request = Request(
+        f"{OLLAMA_BASE_URL}/api/chat",
+        data=json.dumps({"model": OLLAMA_MODEL, "messages": messages, "stream": False}).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+
+    try:
+        with urlopen(request, timeout=120) as response:
+            result = json.loads(response.read().decode("utf-8"))
+    except HTTPError as error:
+        raise HTTPException(status_code=502, detail=f"Ollama returned HTTP {error.code}.") from error
+    except (URLError, TimeoutError) as error:
+        raise HTTPException(
+            status_code=503,
+            detail="Ollama is unavailable. Start Ollama and check OLLAMA_BASE_URL.",
+        ) from error
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise HTTPException(status_code=502, detail="Ollama returned an invalid response.") from error
+
+    message = result.get("message", {})
+    content = message.get("content") if isinstance(message, dict) else None
+    if not isinstance(content, str):
+        raise HTTPException(status_code=502, detail="Ollama response did not contain message content.")
+    return content

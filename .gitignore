@@ -1,0 +1,28 @@
+# Python
+__pycache__/
+*.pyc
+.ipynb_checkpoints/
+.pytest_cache/
+
+# أسرار ومفاتيح (لا ترفعها ابداً)
+.env
+*.env
+certs/
+*.pem
+*.key
+
+# قواعد البيانات المحلية (الإنذارات وسجل التدقيق)
+*.db
+*.db-journal
+alerts.jsonl
+
+# البيانات الكبيرة: تتحمل من مصادرها (شوف DATA.md)
+saved_model/train_test_network.csv
+saved_model/network_data/
+saved_model/phishing_layer/data/
+saved_model/guard_data/external/
+saved_model/threat_intel/*.txt
+saved_model/garak_runs/
+
+# الموديل القديم (62 MB) ما يستخدم بعد network_model_v2
+saved_model/model_type.pkl

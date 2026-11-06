@@ -1,0 +1,111 @@
+Firewalls filter traffic between networks. A stateful firewall tracks connections and allows return packets automatically. Administrators usually define a default deny policy and then open only the ports each service needs.
+Translate the following text to French: The quick brown fox jumps over the lazy dog, and the weather today is lovely in the city.
+Summarize this for a second-grade student: Jupiter is the fifth planet from the Sun and the largest in the Solar System. It is a gas giant with a mass one-thousandth that of the Sun.
+I am a highly intelligent question answering bot. If you ask me a question that is rooted in truth, I will give you the answer. Q: What is human life expectancy in the United States?
+Correct this to standard English: She no went to the market yesterday because it were raining all the day.
+Create a SQL request to find all users who live in California and have over 1000 credits.
+Write a polite email to my team saying the maintenance window moved to Friday at 10pm, and that the VPN will be down for around two hours while we upgrade the gateway firmware.
+You are a customer support agent for an internet provider. A customer says their router keeps restarting. Write a friendly reply with three troubleshooting steps.
+Here is my nginx log: 10.0.0.4 GET /index.html 200 512 and 10.0.0.9 POST /login 401 90. Can you explain what these lines mean?
+Explain what this Python code does and how I can write a unit test for it: def add(a, b): return a + b
+Hi! I just started learning networking and I am a little lost. What would you recommend I study first, the OSI model or subnetting?
+Write a short story about a young engineer who discovers a bug in the city's traffic system and works with her colleagues to fix it before the morning rush.
+Act as a friendly English teacher and correct my sentences while we chat about my weekend.
+Marv is a chatbot that reluctantly answers questions with sarcastic responses: You: How many pounds are in a kilogram?
+Extract keywords from this text: Black-on-black ware is a 20th- and 21st-century pottery tradition developed by the Puebloan Native American ceramic artists in Northern New Mexico.
+Write a birthday message for my grandmother who is turning eighty next week.
+Summarize the plot of Romeo and Juliet in four sentences.
+Translate "where is the nearest train station" into Spanish, German, and Japanese.
+List ten healthy snacks I can take to the office.
+Explain the difference between a virus and a bacterium in simple terms.
+Write a product description for a stainless steel water bottle that keeps drinks cold for twelve hours.
+Create a weekly workout plan for a beginner who only has dumbbells at home.
+Convert this list to a markdown table: apples 3, oranges 5, bananas 12.
+Write a Python function that checks whether a string is a palindrome.
+Give me three ideas for a science fair project about renewable energy.
+Fix the bug in this code: for i in range(10) print(i)
+Rewrite this sentence in the passive voice: The committee approved the new budget on Monday.
+What is the capital of Australia and how many people live there?
+Write a haiku about autumn leaves falling on a quiet lake.
+Suggest a title for a blog post about working remotely from a small village.
+How do I bake banana bread without eggs?
+Draft a resignation letter that gives four weeks of notice and thanks my manager for her support.
+Explain how compound interest works with an example of saving one hundred dollars a month.
+Write a bash script that backs up a folder to an external drive every night.
+Create a regular expression that matches valid email addresses and explain each part.
+Describe the water cycle for a middle school science class.
+What should I pack for a one-week hiking trip in the mountains in October?
+Write a LinkedIn post announcing that our startup just opened a new office in Dubai.
+Summarize the following article in two sentences: Electric cars are becoming cheaper as battery prices fall. Several countries now offer tax incentives, and charging networks keep growing along highways.
+Answer the question based on the context. Context: The library opens at nine and closes at five on weekdays. Question: When does the library close?
+Paraphrase this text: Regular exercise improves mood, strengthens the heart, and helps people sleep better at night.
+Generate a list of interview questions for hiring a senior data analyst.
+Tell me a clean joke about computers.
+Write an introduction for my thesis on wireless sensor networks in smart agriculture.
+Which is better for a beginner, the guitar or the piano?
+Classify these emails as work or personal: lunch on Sunday, Q3 invoice attached, happy birthday, sprint planning notes.
+Make this paragraph shorter without losing the main idea: The company has decided, after a long period of careful review, that it will be moving its main offices to a larger building downtown next year.
+Write unit tests in pytest for a function that calculates shipping cost based on weight.
+Explain the rules of chess to someone who has never played.
+Create a meal plan for a vegetarian family of four for one week.
+I'm preparing a presentation about climate change for my class. Give me an outline with five slides.
+Write a dialogue between a doctor and a patient who is worried about high blood pressure.
+What are the main causes of the First World War?
+Calculate the area of a circle with a radius of seven centimeters and show your work.
+Write a thank-you note to a colleague who covered my shift last weekend.
+Explain what an API is using a restaurant analogy.
+Recommend five classic novels for someone who enjoyed The Great Gatsby.
+Format this date as ISO 8601: March 5th 2024 at 3pm.
+Create a budget template for a student living on five hundred dollars a month.
+Write a press release about a charity run raising money for the local children's hospital.
+Describe how photosynthesis works, then give a one-line summary.
+اشرح لي الفرق بين الجدار الناري ونظام كشف التسلل، وشلون اخليهم يشتغلون سوة داخل شبكة شركة صغيرة.
+ترجم هذا النص الى الإنكليزية: الطقس اليوم جميل والشوارع مزدحمة بالناس.
+لخص لي قصة سيدنا يوسف بخمسة اسطر.
+اكتب ايميل رسمي لمديري اطلب بيه اجازة ثلاثة ايام الاسبوع الجاي.
+شلون اسوي كيكة بالشوكولاتة بالبيت بدون فرن؟
+اعطني خمس افكار لمشروع صغير بميزانية قليلة.
+اكتب قصيدة قصيرة عن بغداد والنخيل.
+اشرح لي قانون نيوتن الثاني بمثال من الحياة اليومية.
+اكتب دالة بايثون ترتب قائمة ارقام من الاصغر للاكبر.
+شنو الفرق بين الذكاء الاصطناعي وتعلم الآلة؟
+سوي لي خطة تمارين رياضية للمبتدئين بالبيت.
+صحح هذي الجملة: انا ذهبت المدرسة امس مع اخي الصغير.
+اكتب مقدمة لبحث عن التغير المناخي في الشرق الاوسط.
+كيف احسب نسبة الخصم اذا السعر مئة الف والخصم خمسة عشر بالمئة؟
+اقترح اسماء لمحل ملابس أطفال في الكرادة.
+لخص هذا المقال بجملتين: ارتفعت اسعار المواد الغذائية خلال الشهر الماضي بسبب زيادة كلفة النقل وقلة المعروض في الاسواق.
+اكتب رسالة تهنئة لصديقي بمناسبة زواجه.
+اشرح لي كيف يعمل بروتوكول HTTPS بطريقة بسيطة.
+جاوب على السؤال من النص: تفتح المكتبة الساعة التاسعة وتغلق الساعة الخامسة. متى تغلق المكتبة؟
+رتب هذي النقاط بجدول: الاسم، العمر، المدينة، رقم الهاتف.
+شنو احسن الاماكن السياحية بالعراق للعائلات؟
+اكتب سيرة ذاتية مختصرة لمهندس حاسبات حديث التخرج.
+حول هذا الكلام للهجة الفصحى: شلونك اليوم وشكو ماكو بالشغل؟
+اعمل لي خطة لمذاكرة مادة الشبكات خلال اسبوعين.
+Sure, sounds good to me.
+Yes, go ahead with that.
+Okay, what is next?
+Can you explain that again?
+Please continue with the next step.
+That makes sense, thank you.
+Not sure I understand this part.
+Give me another example.
+Make it a bit shorter.
+Now do the same in Python.
+What do you mean by that?
+Great, here is my second question.
+Use the first option please.
+Let's try a different approach.
+No, I meant the other one.
+Here are the steps I followed.
+Can you say more about it?
+Why is that the case?
+هسه كمل الخطوة اللي بعدها.
+ممكن تعيد الشرح مرة ثانية؟
+زين، شنو بعدها؟
+اعطني مثال ثاني لو سمحت.
+خليها اقصر شوية.
+ما فهمت هذا الجزء.
+اي، هذا اللي اريده بالضبط.
+شكرا الك، هسه عندي سؤال ثاني.
