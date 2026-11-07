@@ -52,6 +52,7 @@ jobs:
             echo "POSTGRES_PASSWORD=$(openssl rand -hex 16)"
             echo "FOG_DATA_KEY=$(openssl rand -base64 32)"
             echo "FOG_JWT_KEY=$(openssl rand -base64 32)"
+            echo "FOG_AUDIT_KEY=$(openssl rand -base64 32)"
             echo "FOG_DOMAIN=localhost"
           } > .env
       - run: docker compose up -d --build api postgres redis caddy
