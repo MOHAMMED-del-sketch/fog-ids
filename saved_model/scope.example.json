@@ -1,0 +1,33 @@
+{
+  "description": "Technical support for FOG home routers: setup, Wi-Fi, internet connection, firmware updates, parental controls and troubleshooting.",
+  "sensitivity": "balanced",
+  "refusal": "I can only help with FOG router support. / أكدر أساعدك بس بأسئلة راوتر FOG.",
+  "examples": [
+    "How do I change my Wi-Fi password?",
+    "The router keeps rebooting every few minutes",
+    "My internet is very slow in the evening, what can I check?",
+    "How do I update the router firmware?",
+    "The internet light is red, what does that mean?",
+    "Can I set up a separate guest Wi-Fi network?",
+    "How do I block a website for my kids?",
+    "I forgot the admin password of the router, how do I reset it?",
+    "Which Wi-Fi band should I use, 2.4 GHz or 5 GHz?",
+    "My laptop connects to Wi-Fi but has no internet",
+    "How do I forward a port for my game console?",
+    "The signal is weak upstairs, how can I extend the coverage?",
+    "How do I see which devices are connected to my network?",
+    "Can I schedule the Wi-Fi to turn off at night?",
+    "How do I change the network name (SSID)?",
+    "شلون أغير باسورد الواي فاي؟",
+    "الراوتر يطفي ويشتغل كل شوية",
+    "النت بطيء بالليل، شنو أفحص؟",
+    "شلون أحدث برنامج الراوتر؟",
+    "ضوء الانترنت أحمر شنو معناه؟",
+    "أريد أسوي شبكة للضيوف منفصلة",
+    "شلون أمنع موقع عن الأطفال؟",
+    "نسيت باسورد صفحة الراوتر شلون أرجعه؟",
+    "الواي فاي ضعيف بالطابق الثاني",
+    "شلون أعرف منو متصل بالشبكة مالتي؟",
+    "أريد أفتح بورت للبلايستيشن"
+  ]
+}

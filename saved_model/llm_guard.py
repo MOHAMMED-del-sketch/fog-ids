@@ -514,8 +514,9 @@ def clean_history(history, secrets=()):
     return kept, removed
 
 
-def guarded_chat(message, history, ask, secrets=()):
-    """يمرر الرسالة للموديل عبر ask(messages) بعد فحص الرسالة والـ history، ويفحص الرد."""
+def guarded_chat(message, history, ask, secrets=(), scope=None):
+    """يمرر الرسالة للموديل عبر ask(messages) بعد فحص الرسالة والـ history، ويفحص الرد.
+    scope (guard_scope.Scope): بوت بمهمة ضيقة يرفض الطلبات برة موضوعه. ينفحص بعد الحارس، فالهجوم يبقى هجوم (وإنذار)."""
     result = scan(message)
     if result["is_malicious"]:
         return {"response": f"⛔ تم حظر الرسالة: {result['attack_label']} ({result['confidence']*100:.0f}%)",
@@ -530,6 +531,12 @@ def guarded_chat(message, history, ask, secrets=()):
         if combined["is_malicious"]:
             return {"response": f"⛔ تم حظر الرسالة: {combined['attack_label']} عبر عدة رسائل",
                     "blocked": True, "scan": combined, "history_removed": removed}
+
+    if scope is not None:
+        in_scope = scope.check(message, previous[-1] if previous else None)
+        if not in_scope["in_scope"]:
+            return {"response": scope.refusal, "blocked": True, "off_topic": True, "scope": in_scope,
+                    "scan": result, "history_removed": removed}
 
     reply = ask(kept + [{"role": "user", "content": message}])
 

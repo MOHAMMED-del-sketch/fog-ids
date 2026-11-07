@@ -18,3 +18,9 @@
 
 الملفات الصغيرة اللي تنرفع لـ git: `guard_data/benign_tasks.txt` و `guard_data/danitw_holdout.json` (الـ 64 جيلبريك من اختبار garak،
 محجوزة للاختبار فقط ومحذوف القريب منها من التدريب).
+
+## ملف مشتق ينرفع لـ git: `saved_model/guard_scope_background.npz`
+embeddings (bge-m3، float16، 4.5 MB) لـ 2,500 طلب عام يستخدمها نطاق البوت (`guard_scope.py`) كـ "برة الموضوع".
+النصوص نفسها ما موجودة بالملف، بس الـ vectors. مأخوذة من اجزاء **التدريب** بس من: verazuo/jailbreak_llms regular prompts (MIT)،
+f/awesome-chatgpt-prompts (CC0)، `guard_data/benign_tasks.txt`، ونص الكلام العربي السليم من بيانات التصيد العربي.
+اعادة بنائه (مثلاً لو تغير موديل الـ embedding):  `python guard_scope.py build-background`

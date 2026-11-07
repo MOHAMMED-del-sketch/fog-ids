@@ -15,6 +15,7 @@ from network_features import CATEGORICAL, build_features, build_features_fast
 from ollama_client import OLLAMA_MODEL, ask_ollama
 from llm_guard import guarded_chat, load_secrets, scan
 from redteam_dataset import CASES
+import guard_scope
 import management
 import mlops
 import network_baseline
@@ -29,6 +30,36 @@ from threat_intel import ThreatIntel
 HERE = os.path.dirname(os.path.abspath(__file__))
 # أسرار ممنوع تطلع برد الموديل (مفصولة بفاصلة)، مثال: set GUARD_SECRETS=MyAdminCode123
 PROTECTED_SECRETS = load_secrets()
+
+
+class ScopeHolder:
+    """نطاق البوت (guard_scope.py) من FOG_GUARD_SCOPE_FILE. غلط بالإعداد (JSON، امثلة قليلة) = الخادم ما يشتغل.
+    Ollama واكف وقت التشغيل = ينبني اول ما يرجع (المحادثة نفسها تحتاج Ollama اصلاً)."""
+
+    def __init__(self, path=None):
+        self.path = os.getenv("FOG_GUARD_SCOPE_FILE", "") if path is None else path
+        self.scope = None
+        self.lock = threading.Lock()
+        if self.path:
+            problem = guard_scope.config_problem(self.path)
+            if problem:
+                raise SystemExit(f"refusing to start - {self.path}: {problem}")
+            self.get()
+
+    def get(self):
+        if not self.path or self.scope is not None:
+            return self.scope
+        with self.lock:
+            if self.scope is None:
+                try:
+                    self.scope = guard_scope.load(self.path)
+                    print(f"guard scope: {self.scope.n_examples} examples, sensitivity {self.scope.sensitivity}", flush=True)
+                except Exception as error:  # الإعداد انفحص فوق، فالباقي embedding (مثلاً Ollama واكف): نعيد بالطلب الجاي
+                    print(f"WARNING: guard scope not built yet (embeddings unavailable): {error}", flush=True)
+        return self.scope
+
+
+SCOPE = ScopeHolder()
 
 # ========== تحميل الموديلات ==========
 # network_model_v2.pkl من train_network_model.py (TON_IoT + IoT-23، بدون src_port وحقول التطبيق)
@@ -341,9 +372,11 @@ def threat_intel_status(user=Depends(require("viewer"))):
 @app.post("/chat")
 def chat(data: ChatRequest, user=Depends(require("analyst"))):
     history = [{"role": item.role, "content": item.content} for item in data.history]
-    result = guarded_chat(data.message, history, ask_ollama, PROTECTED_SECRETS)
-    METRICS.inc("fog_guard_chats_total", {"blocked": str(result["blocked"]).lower()})
-    if result["blocked"]:
+    result = guarded_chat(data.message, history, ask_ollama, PROTECTED_SECRETS, scope=SCOPE.get())
+    METRICS.inc("fog_guard_chats_total", {"blocked": str(result["blocked"]).lower(),
+                                          "off_topic": str(bool(result.get("off_topic"))).lower()})
+    # برة الموضوع مو هجوم: رفض مهذب بدون إنذار امني (لو كان هجوم، الحارس قبله كان حظره وسجّله)
+    if result["blocked"] and not result.get("off_topic"):
         out = result.get("output_scan") or {}
         # الحظر اما على رسالة المستخدم او على رد الموديل (تسريب سر / قبول جيلبريك)
         kind = "output_" + out["findings"][0].replace(" ", "_") if out.get("blocked") else result["scan"]["attack_type"]
@@ -358,6 +391,9 @@ def chat(data: ChatRequest, user=Depends(require("analyst"))):
 def scan_prompt(data: ScanRequest, user=Depends(require("analyst"))):
     result = scan(data.prompt)
     METRICS.inc("fog_guard_scans_total", {"verdict": result["verdict"]})
+    scope = SCOPE.get()
+    if scope is not None:
+        result["scope"] = scope.check(data.prompt)
     return result
 
 
