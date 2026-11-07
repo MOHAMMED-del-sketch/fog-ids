@@ -26,14 +26,36 @@ _lock = threading.Lock()
 _keys = {}
 
 
+PRODUCTION = os.getenv("FOG_ENV", "") == "production"
+
+
+def _vault_secret(name):
+    """HashiCorp Vault (KV v2) بدون مكتبات: VAULT_ADDR, VAULT_TOKEN, FOG_VAULT_PATH (مثل secret/data/fog-ids).
+    المفتاح بالـ Vault بنفس اسم المتغير (FOG_DATA_KEY ...). بهيج المفاتيح مو على نفس السيرفر ويا القاعدة."""
+    addr, token, path = os.getenv("VAULT_ADDR", ""), os.getenv("VAULT_TOKEN", ""), os.getenv("FOG_VAULT_PATH", "")
+    if not (addr and token and path):
+        return None
+    if not addr.startswith("https://") and not addr.startswith(("http://127.0.0.1", "http://localhost")):
+        raise ValueError("VAULT_ADDR must be https://")
+    import json
+    import urllib.request
+    req = urllib.request.Request(f"{addr.rstrip('/')}/v1/{path.strip('/')}", headers={"X-Vault-Token": token})
+    with urllib.request.urlopen(req, timeout=10) as r:  # nosec B310 - محصور بـ https فوق
+        data = json.loads(r.read())["data"]
+    return data.get("data", data).get(name)
+
+
 def _load_key(env, filename):
-    """مفتاح 32 بايت: من متغير البيئة، او من ملف محلي، او ينولد وينحفظ اول مرة."""
+    """مفتاح 32 بايت، بالترتيب: متغير البيئة -> Vault -> ملف محلي (التطوير فقط؛ بالإنتاج FOG_ENV=production يرفض)."""
     with _lock:
         if env in _keys:
             return _keys[env]
-        value = os.getenv(env, "")
+        value = os.getenv(env, "") or _vault_secret(env)
         if value:
             key = base64.b64decode(value)
+        elif PRODUCTION:
+            raise RuntimeError(f"{env} is missing: in production set it in the environment or in Vault "
+                               "(FOG_ENV=production never stores keys next to the database)")
         else:
             path = os.path.join(SECRETS_DIR, filename)
             if os.path.exists(path):
@@ -65,6 +87,11 @@ def decrypt(value):
         return value
     raw = base64.b64decode(value[len(PREFIX):])
     return AESGCM(_load_key("FOG_DATA_KEY", "data.key")).decrypt(raw[:12], raw[12:], None).decode("utf-8")
+
+
+def audit_mac(data):
+    """HMAC-SHA256 بمفتاح سري (FOG_AUDIT_KEY): اللي عنده القاعدة بدون المفتاح ما يقدر يعيد حساب سلسلة التدقيق."""
+    return hmac.new(_load_key("FOG_AUDIT_KEY", "audit.key"), data, hashlib.sha256).hexdigest()
 
 
 # ========== TOTP ==========

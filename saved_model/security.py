@@ -58,8 +58,9 @@ SECURITY_HEADERS = {
     "X-Content-Type-Options": "nosniff",
     "X-Frame-Options": "DENY",
     "Referrer-Policy": "no-referrer",
+    # script-src 'self' بدون unsafe-inline: حتى لو أحد دس <script> بالصفحة ما يشتغل (السكربتات بملفات ui/*.js)
     "Content-Security-Policy": (
-        "default-src 'self'; script-src 'self' 'unsafe-inline'; "
+        "default-src 'self'; script-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; "
         "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; "
         "connect-src 'self'; img-src 'self' data:; frame-ancestors 'none'"
     ),
@@ -144,21 +145,36 @@ def mfa_failed(name):
 
 # ========== توكن التأسيس (مرة وحدة) ==========
 _bootstrap = {"token": None, "expires": 0.0}
+# التوكن ينكتب بملف صلاحياته لصاحب العملية بس، مو بالـ logs (اللي يقراها docker logs او اي نظام تجميع سجلات)
+BOOTSTRAP_FILE = os.getenv("FOG_BOOTSTRAP_FILE", os.path.join(fog_crypto.SECRETS_DIR, "bootstrap.token"))
+
+
+def _remove_bootstrap_file():
+    try:
+        os.remove(BOOTSTRAP_FILE)
+    except FileNotFoundError:
+        pass
 
 
 def new_bootstrap_token():
     _bootstrap["token"] = "boot_" + secrets.token_urlsafe(24)
     _bootstrap["expires"] = time.time() + BOOTSTRAP_TTL_SECONDS
+    os.makedirs(os.path.dirname(BOOTSTRAP_FILE), exist_ok=True)
+    fd = os.open(BOOTSTRAP_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(_bootstrap["token"] + "\n")
     return _bootstrap["token"]
 
 
 def _bootstrap_valid(key, store):
-    return bool(_bootstrap["token"] and key and time.time() < _bootstrap["expires"]
-                and hmac.compare_digest(key, _bootstrap["token"]) and not store.has_users())
+    if _bootstrap["token"] and time.time() >= _bootstrap["expires"]:
+        consume_bootstrap()  # انتهى: نمسحه من الذاكرة والقرص
+    return bool(_bootstrap["token"] and key and hmac.compare_digest(key, _bootstrap["token"]) and not store.has_users())
 
 
 def consume_bootstrap():
     _bootstrap["token"] = None
+    _remove_bootstrap_file()
 
 
 # ========== الهوية ==========
@@ -257,14 +273,22 @@ _audit_queue = queue.Queue(maxsize=10000)
 
 
 def _audit_worker():
+    """يجمع السطور دفعات (لحد 500 او 0.5 ثانية) ويكتبها بمعاملة وحدة بدل معاملة لكل طلب."""
     while True:
-        item = _audit_queue.get()
+        batch = [_audit_queue.get()]
+        deadline = time.monotonic() + 0.5
+        while len(batch) < 500:
+            try:
+                batch.append(_audit_queue.get(timeout=max(0.0, deadline - time.monotonic())))
+            except queue.Empty:
+                break
         try:
-            storage.get_store().audit(*item)
+            storage.get_store().audit_many(batch)
         except Exception as error:  # فشل السجل ما يوقف الخدمة، بس ينطبع
-            print(f"WARNING: audit log write failed: {error}", flush=True)
+            print(f"WARNING: audit log write failed ({len(batch)} lines): {error}", flush=True)
         finally:
-            _audit_queue.task_done()
+            for _ in batch:
+                _audit_queue.task_done()
 
 
 threading.Thread(target=_audit_worker, daemon=True, name="fog-audit").start()
@@ -316,8 +340,9 @@ def install(app):
     if DEV_MODE and not auth_configured(store):
         print("WARNING: FOG_DEV_MODE=1 and no users - the API is OPEN. Never use this in production.", flush=True)
     elif not auth_configured(store):
-        token = _bootstrap["token"] if _bootstrap["token"] and time.time() < _bootstrap["expires"] \
-            else new_bootstrap_token()
+        if not (_bootstrap["token"] and time.time() < _bootstrap["expires"]):
+            new_bootstrap_token()
         print("=" * 72 + "\nNo users yet - every request is rejected until you create an admin.\n"
-              f"One-time bootstrap token (valid 15 minutes, only for POST /users):\n  {token}\n"
+              f"One-time bootstrap token (valid 15 minutes, only for POST /users) is in:\n  {BOOTSTRAP_FILE}\n"
+              "(readable only by this account; deleted when used or expired)\n"
               "or on this server:  python manage.py create-user admin admin\n" + "=" * 72, flush=True)

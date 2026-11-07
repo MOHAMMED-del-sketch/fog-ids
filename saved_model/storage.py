@@ -120,9 +120,10 @@ pending_labels = Table(
     Column("payload", Text, nullable=False),  # مشفر: الاتصال او الإيميل والتصنيف
     Column("proposed_by", String(100), nullable=False),
     Column("auto_check", Text),  # نتيجة الفحص الآلي قبل المراجعة
-    Column("status", String(20), nullable=False, default="pending"),  # pending / approved / rejected
+    Column("status", String(20), nullable=False, default="pending"),  # pending/scheduled/approved/rejected/cancelled
     Column("reviewed_by", String(100)),
     Column("reviewed_ts", Float),
+    Column("apply_after", Float),  # وضع admin الوحيد: الموافقة تتطبق بعد قفل زمني (24 ساعة) إذا ما انلغت
 )
 
 
@@ -136,8 +137,14 @@ def _iso(ts):
 
 
 def _audit_hash(prev, ts, user, role, method, path, status, ip, ms):
+    # HMAC مو sha256 عادي: لو مهاجم عنده القاعدة والكود بس (بدون FOG_AUDIT_KEY) ما يقدر يعيد بناء السلسلة
     line = json.dumps([prev, round(ts, 6), user, role, method, path, status, ip, ms], ensure_ascii=False)
-    return hashlib.sha256(line.encode("utf-8")).hexdigest()
+    return fog_crypto.audit_mac(line.encode("utf-8"))
+
+
+ANCHOR_PATH = os.getenv("FOG_AUDIT_ANCHOR", "")  # ملف على مجلد مشترك/للقراءة فقط بجهاز ثاني
+ANCHOR_EVERY = int(os.getenv("FOG_AUDIT_ANCHOR_EVERY", "100"))
+SYSLOG_ADDR = os.getenv("FOG_SYSLOG_ADDR", "")  # host:port (UDP) لسيرفر سجلات خارجي
 
 
 APPEND_ONLY = {
@@ -176,7 +183,7 @@ class Store:
         """قاعدة قديمة (قبل هذي النسخة): نضيف الأعمدة الجديدة، ونفعّل منع التعديل على سجل التدقيق."""
         insp = inspect(self.engine)
         with self.engine.begin() as c:
-            for table in (users, audit_log):
+            for table in (users, audit_log, pending_labels):
                 have = {col["name"] for col in insp.get_columns(table.name)}
                 for col in table.columns:
                     if col.name not in have:
@@ -269,39 +276,76 @@ class Store:
         self.set_setting("security_epoch", self.security_epoch() + 1)
         return names
 
-    # ---------- سجل التدقيق (سلسلة hash، إضافة فقط) ----------
+    # ---------- سجل التدقيق (سلسلة HMAC، إضافة فقط) ----------
     def audit(self, user, role, method, path, status, ip, ms, ts=None):
-        ts = ts or time.time()
-        path, ms = path[:300], round(ms, 1)
+        self.audit_many([(user, role, method, path, status, ip, ms, ts or time.time())])
+
+    def audit_many(self, items):
+        """يكتب دفعة سطور بمعاملة وحدة (اسرع بكثير من سطر سطر تحت الحمل)، والسلسلة تبقى متصلة."""
+        if not items:
+            return
+        lines, anchors = [], []
         with self._lock, self.engine.begin() as c:
-            q = select(audit_log.c.hash).order_by(desc(audit_log.c.id)).limit(1)
             if self.engine.dialect.name == "postgresql":
                 c.execute(text("LOCK TABLE audit_log IN SHARE ROW EXCLUSIVE MODE"))  # سيرفرات متعددة: سلسلة وحدة
-            last = c.execute(q).first()
+            last = c.execute(select(audit_log.c.id, audit_log.c.hash).order_by(desc(audit_log.c.id)).limit(1)).first()
             prev = last.hash if last and last.hash else GENESIS
-            digest = _audit_hash(prev, ts, user, role, method, path, status, ip, ms)
-            c.execute(insert(audit_log).values(ts=ts, user=user, role=role, method=method, path=path, status=status,
-                                               ip=ip, ms=ms, prev_hash=prev, hash=digest))
+            next_id = (last.id if last else 0) + 1
+            for user, role, method, path, status, ip, ms, ts in items:
+                path, ms = str(path)[:300], round(float(ms), 1)
+                digest = _audit_hash(prev, ts, user, role, method, path, status, ip, ms)
+                c.execute(insert(audit_log).values(id=next_id, ts=ts, user=user, role=role, method=method, path=path,
+                                                   status=status, ip=ip, ms=ms, prev_hash=prev, hash=digest))
+                lines.append((ts, user, role, method, path, status, ip, digest, prev))
+                if next_id % ANCHOR_EVERY == 0:
+                    anchors.append({"id": next_id, "hash": digest, "ts": ts})
+                prev, next_id = digest, next_id + 1
         if self.audit_log_path:
-            line = json.dumps({"@timestamp": _iso(ts), "event": {"kind": "event", "category": ["web"], "module": "fog_ids",
-                               "outcome": "success" if status < 400 else "failure"}, "user": {"name": user, "roles": [role]},
-                               "http": {"request": {"method": method}, "response": {"status_code": status}},
-                               "url": {"path": path}, "source": {"ip": ip}, "fog": {"hash": digest, "prev_hash": prev}},
-                              ensure_ascii=False)
             with open(self.audit_log_path, "a", encoding="utf-8") as f:
-                f.write(line + "\n")
+                for ts, user, role, method, path, status, ip, digest, prev in lines:
+                    f.write(json.dumps({"@timestamp": _iso(ts), "event": {"kind": "event", "category": ["web"],
+                            "module": "fog_ids", "outcome": "success" if status < 400 else "failure"},
+                            "user": {"name": user, "roles": [role]}, "http": {"request": {"method": method},
+                            "response": {"status_code": status}}, "url": {"path": path}, "source": {"ip": ip},
+                            "fog": {"hash": digest, "prev_hash": prev}}, ensure_ascii=False) + "\n")
+        for anchor in anchors:
+            self._write_anchor(anchor)
 
-    def verify_audit(self):
-        """يعيد حساب السلسلة: يرجع ok او اول سطر انكسرت عنده (تعديل او حذف او إدراج مزوّر)."""
-        prev, n = GENESIS, 0
+    def _write_anchor(self, anchor):
+        """تثبيت خارجي: hash السطر رقم 100، 200، ... ينكتب برة القاعدة. حتى لو انسرق المفتاح والقاعدة سوا
+        وانبنت السلسلة من جديد، ما تطابق المراسي المكتوبة سابقاً بمكان ما يوصله المهاجم."""
+        line = json.dumps(anchor)
+        if ANCHOR_PATH:
+            with open(ANCHOR_PATH, "a", encoding="utf-8") as f:
+                f.write(line + "\n")
+        if SYSLOG_ADDR:
+            import socket
+            host, _, port = SYSLOG_ADDR.rpartition(":")
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+                s.sendto(f"<110>fog-ids audit-anchor {line}".encode("utf-8"), (host, int(port)))
+
+    def verify_audit(self, anchor_path=None):
+        """يعيد حساب السلسلة: يرجع ok او اول سطر انكسرت عنده (تعديل او حذف او إدراج مزوّر)،
+        ويقارنها بالمراسي الخارجية (لو موجودة)."""
+        prev, n, hashes = GENESIS, 0, {}
         with self.engine.connect() as c:
             for r in c.execute(select(audit_log).order_by(audit_log.c.id)):
                 n += 1
                 if r.prev_hash != prev or r.hash != _audit_hash(prev, r.ts, r.user, r.role, r.method, r.path, r.status,
                                                                  r.ip, r.ms):
                     return {"ok": False, "broken_at_id": r.id, "checked": n}
-                prev = r.hash
-        return {"ok": True, "checked": n, "head": prev}
+                prev = hashes[r.id] = r.hash
+        path = anchor_path or ANCHOR_PATH
+        checked_anchors = 0
+        if path and os.path.exists(path):
+            with open(path, encoding="utf-8") as f:
+                for line in f:
+                    anchor = json.loads(line)
+                    if hashes.get(anchor["id"]) != anchor["hash"]:
+                        return {"ok": False, "broken_at_id": anchor["id"], "checked": n,
+                                "reason": "does not match the external anchor (chain was rebuilt or rows deleted)"}
+                    checked_anchors += 1
+        return {"ok": True, "checked": n, "head": prev, "anchors_checked": checked_anchors}
 
     def list_audit(self, limit=100):
         with self.engine.connect() as c:
@@ -428,11 +472,18 @@ class Store:
         with self.engine.connect() as c:
             return [self._label_dict(r) for r in c.execute(q).all()]
 
-    def review_label(self, label_id, status, reviewer):
+    def review_label(self, label_id, status, reviewer, apply_after=None, from_status="pending"):
         with self.engine.begin() as c:
             return c.execute(update(pending_labels).where(
-                pending_labels.c.id == label_id, pending_labels.c.status == "pending").values(
-                status=status, reviewed_by=reviewer, reviewed_ts=time.time())).rowcount > 0
+                pending_labels.c.id == label_id, pending_labels.c.status == from_status).values(
+                status=status, reviewed_by=reviewer, reviewed_ts=time.time(), apply_after=apply_after)).rowcount > 0
+
+    def due_labels(self, now=None):
+        """موافقات وضع admin الوحيد اللي خلص قفلها الزمني وما انلغت."""
+        with self.engine.connect() as c:
+            rows = c.execute(select(pending_labels).where(pending_labels.c.status == "scheduled",
+                                                          pending_labels.c.apply_after <= (now or time.time()))).all()
+        return [self._label_dict(r) for r in rows]
 
     # ---------- خط الأساس ----------
     def add_baseline_sample(self, connection, origin, ts=None):

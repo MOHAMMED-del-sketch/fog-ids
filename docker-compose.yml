@@ -8,7 +8,11 @@
 x-fog: &fog
   build: .
   env_file: .env
-  volumes: ["fog-data:/data", "./saved_model/threat_intel:/app/threat_intel"]
+  volumes:
+    - "fog-data:/data"
+    - "./saved_model/threat_intel:/app/threat_intel"
+    - "./saved_model/guard_models:/app/guard_models:ro"   # DeBERTa (اختياري، شوف guard_deberta.py)
+    - "${FOG_ANCHOR_DIR:-./audit-anchors}:/anchors"       # المراسي: الأفضل مجلد شبكة على جهاز ثاني
   depends_on:
     postgres: {condition: service_healthy}
     redis: {condition: service_healthy}
@@ -22,6 +26,9 @@ x-fog-env: &fog-env
   FOG_AUDIT_LOG: /data/audit.jsonl
   FOG_BASELINE_PATH: /data/network_baseline.pkl
   FOG_SECRETS_DIR: /data/secrets
+  FOG_ENV: production                        # يرفض توليد مفاتيح بملف محلي، و manage.py الخطير يحتاج root
+  FOG_AUDIT_ANCHOR: /anchors/audit-anchors.jsonl
+  FOG_BOOTSTRAP_FILE: /data/secrets/bootstrap.token
   FOG_TRUSTED_PROXIES: "*"                   # Caddy قدامه: ناخذ IP المستخدم الحقيقي من X-Forwarded-For
 
 services:

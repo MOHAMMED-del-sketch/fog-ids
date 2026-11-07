@@ -12,3 +12,8 @@ saved_model/phishing_layer/data
 saved_model/guard_data/external
 saved_model/garak_runs
 saved_model/model_type.pkl
+saved_model/guard_models
+saved_model/secrets
+saved_model/backups
+saved_model/models/archive
+saved_model/phishing_layer/data

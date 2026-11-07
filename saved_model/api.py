@@ -5,18 +5,20 @@ import time
 from fastapi import Depends, FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, PlainTextResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from typing import Literal
 import joblib
 import pandas as pd
 from host_monitor import make_monitor
-from network_features import CATEGORICAL, build_features
+from network_features import CATEGORICAL, build_features, build_features_fast
 from ollama_client import OLLAMA_MODEL, ask_ollama
 from llm_guard import guarded_chat, load_secrets, scan
 from redteam_dataset import CASES
 import management
 import mlops
 import network_baseline
+import notifier
 import security
 import storage
 from management import router as management_router
@@ -139,12 +141,22 @@ class FitRequest(BaseModel):
     force: bool = False  # تدريب رغم وجود حوادث خطيرة مفتوحة (ينسجل بالتدقيق)
 
 
+FAST_PATH_ROWS = 64  # تحت هذا العدد: ميزات بدون pandas وترميز بقاموس (نفس النتيجة، اسرع بكثير للطلب المفرد)
+CATEGORY_CODES = [{v: float(i) for i, v in enumerate(cats)} for cats in NETWORK["encoder"].categories_]
+
+
 def model_score(df):
-    X = build_features(df)
+    small = len(df) <= FAST_PATH_ROWS
+    X = build_features_fast(df.to_dict("records")) if small else build_features(df)
     encoder = NETWORK["encoder"]
     unknown = [{c: X.at[i, c] for c, known in zip(CATEGORICAL, encoder.categories_) if X.at[i, c] not in known}
                for i in X.index]
-    X[CATEGORICAL] = encoder.transform(X[CATEGORICAL])  # القيم الجديدة تاخذ رمز "غير معروف" بدل ما تتبدل بقيمة ثانية
+    # القيم الجديدة تاخذ رمز "غير معروف" (-1) بدل ما تتبدل بقيمة ثانية، مثل OrdinalEncoder بالتدريب
+    if small:
+        for c, codes in zip(CATEGORICAL, CATEGORY_CODES):
+            X[c] = [codes.get(v, -1.0) for v in X[c]]
+    else:
+        X[CATEGORICAL] = encoder.transform(X[CATEGORICAL])
     proba = NETWORK["model"].predict_proba(X)
     classes = list(NETWORK["model"].classes_)
     normal = classes.index("normal")
@@ -275,6 +287,13 @@ def _maintenance():
             store = storage.get_store()
             store.purge()
             store.prune_baseline(time.time() - 2 * WINDOW_DAYS * 86400)
+            applied = management.apply_due_labels(store)  # موافقات admin الوحيد اللي خلص قفلها الزمني
+            if applied:
+                print(f"time-locked labels applied: {applied}", flush=True)
+            drift = METRICS.drift(NETWORK_REF)
+            if drift is not None and drift > mlops.PSI_ALERT:
+                notifier.notify("model_drift", f"network traffic drifted from training data (PSI {drift:.2f} > "
+                                f"{mlops.PSI_ALERT}): review alerts and consider retraining", {"psi": drift})
             due = REFIT_HOURS > 0 and BASELINE["learning"] and (
                 BASELINE["last_fit"] is None or time.time() - BASELINE["last_fit"] > REFIT_HOURS * 3600)
             if due:
@@ -369,6 +388,9 @@ def metrics(user=Depends(require("viewer"))):
 
 
 # ========== الواجهات ==========
+app.mount("/static", StaticFiles(directory=os.path.join(HERE, "ui")), name="static")
+
+
 @app.get("/ui")
 def ui():
     return FileResponse(os.path.join(HERE, "ui", "index.html"))

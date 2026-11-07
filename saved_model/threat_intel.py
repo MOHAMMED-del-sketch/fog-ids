@@ -15,6 +15,7 @@ import os
 import re
 import sys
 import threading
+import urllib.parse
 import urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -24,8 +25,15 @@ FEEDS = {
     "feodo_ips.txt": "https://feodotracker.abuse.ch/downloads/ipblocklist_recommended.txt",
     # دومينات توزع برامج خبيثة
     "urlhaus_domains.txt": "https://urlhaus.abuse.ch/downloads/hostfile/",
+    # روابط تصيد نشطة (تتحدث كل ساعات)؛ نخزن الدومين بس
+    "openphish_domains.txt": "https://openphish.com/feed.txt",
 }
 DOMAIN = re.compile(r"^(?=.{4,253}$)([a-z0-9-]{1,63}\.)+[a-z]{2,63}$")
+SHARED_HOSTING = {"google.com", "googleusercontent.com", "github.io", "githubusercontent.com", "microsoft.com",
+                  "sharepoint.com", "office.com", "live.com", "dropbox.com", "amazonaws.com", "cloudfront.net",
+                  "azureedge.net", "web.app", "firebaseapp.com", "netlify.app", "vercel.app", "pages.dev",
+                  "workers.dev", "weebly.com", "wixsite.com", "blogspot.com", "glitch.me", "000webhostapp.com",
+                  "ipfs.io", "docs.google.com", "forms.gle", "notion.site", "canva.site", "godaddysites.com"}
 MAX_FEED_BYTES = 50 * 1024 * 1024
 
 
@@ -35,6 +43,11 @@ def _parse_line(line):
         return None, None
     parts = line.split()
     value = parts[-1]  # hostfile: "127.0.0.1  evil.com"
+    if "://" in value:  # OpenPhish: رابط كامل -> الدومين
+        value = (urllib.parse.urlsplit(value).hostname or "").lower()
+        # مواقع استضافة مشتركة (مثل sites.google.com): ما نحظر الدومين كله بسبب صفحة وحدة
+        if value in SHARED_HOSTING or any(value.endswith("." + h) for h in SHARED_HOSTING):
+            return None, None
     try:
         return "ip", str(ipaddress.ip_address(value))
     except ValueError:

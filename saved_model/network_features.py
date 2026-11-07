@@ -33,6 +33,41 @@ def build_features(df):
     return X[FEATURES]
 
 
+def _num(v):
+    if v in ("-", "", None):
+        return 0.0
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return 0.0
+    return 0.0 if f != f else f  # NaN -> 0 مثل to_numeric(...).fillna(0)
+
+
+def _cat(v):
+    s = str(v)
+    return "-" if s in ("", "nan") else s
+
+
+def build_features_fast(rows):
+    """نفس build_features بالضبط لكن بدون عمليات pandas عمود عمود: للطلبات الصغيرة (/predict) اسرع بكثير.
+    pandas على صف واحد كان ياخذ ~40% من زمن الطلب."""
+    out = []
+    for r in rows:
+        f = {c: _cat(r.get(c, "-")) for c in CATEGORICAL}
+        f.update({c: _num(r.get(c, 0)) for c in NUMERIC})
+        f["bytes_ratio"] = (f["dst_ip_bytes"] + 1) / (f["src_ip_bytes"] + 1)
+        f["pkts_ratio"] = (f["dst_pkts"] + 1) / (f["src_pkts"] + 1)
+        f["src_bytes_per_pkt"] = f["src_ip_bytes"] / max(f["src_pkts"], 1)
+        f["dst_bytes_per_pkt"] = f["dst_ip_bytes"] / max(f["dst_pkts"], 1)
+        f["pkts_per_sec"] = (f["src_pkts"] + f["dst_pkts"]) / max(f["duration"], 1e-3)
+        f["no_reply"] = float(f["dst_pkts"] == 0)
+        out.append(f)
+    X = pd.DataFrame(out, columns=FEATURES)
+    for c in NUMERIC + ENGINEERED:
+        X[c] = X[c].astype(float)
+    return X
+
+
 def read_zeek_labeled(path):
     """يقرأ conn.log.labeled من IoT-23 (آخر 3 أعمدة احياناً مفصولة بمسافات بدل tab)."""
     rows, fields = [], None

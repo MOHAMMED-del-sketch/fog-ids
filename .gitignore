@@ -9,6 +9,10 @@ __pycache__/
 *.env
 certs/
 saved_model/secrets/
+saved_model/backups/
+*.fogbak
+saved_model/guard_models/
+saved_model/phishing_layer/data/tranco/
 # نسخ الموديلات القديمة (registry.json يبقى بـ git، والملفات الكبيرة لا)
 saved_model/models/archive/
 *.pem

@@ -21,12 +21,13 @@ import numpy as np
 import pandas as pd
 from sklearn.ensemble import IsolationForest
 
-from network_features import CATEGORICAL, ENGINEERED, NUMERIC, build_features
+from network_features import CATEGORICAL, ENGINEERED, NUMERIC, build_features, build_features_fast
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 BASELINE_PATH = os.getenv("FOG_BASELINE_PATH", os.path.join(HERE, "network_baseline.pkl"))
 MAX_FALSE_ALARM = 0.01  # نسبة ترافيك فترة التعلّم اللي نسمح تنحسب غريبة
 MIN_SAMPLES = 200  # أقل من هيج ما يكفي نعرف شكل الشبكة
+PREFILTER = 0.02  # نسبة الأغرب اللي تنشال من بيانات التعلّم قبل التدريب
 WELL_KNOWN_PORTS = [21, 22, 23, 25, 53, 80, 123, 443, 445, 1883, 3389, 8080, 8443]
 
 
@@ -48,29 +49,54 @@ def _matrix(X, categories):
     return np.column_stack(list(cols.values()))
 
 
+NOVELTY_MARGIN = 1.0  # بمقياس log1p: قيمة اكبر من اعلى قيمة شفناها بـ ~2.7 مرة، او بروتوكول/خدمة ما شفناها ابداً
+
+
 class Baseline:
-    def __init__(self, model, categories, threshold, n_samples):
+    def __init__(self, model, categories, threshold, n_samples, low=None, high=None):
         self.model = model
         self.categories = categories
         self.threshold = threshold
         self.n_samples = n_samples
+        # نطاق كل ميزة وقت التعلّم. IsolationForest ما يقسم على ميزة كانت ثابتة بالتدريب، فلو شبكتك كلها UDP
+        # وفجأة اجا TCP ما يشوفه غريب. فحص "الجديد كلياً" يغطي هذا العمى
+        self.low, self.high = low, high
+
+    def novel(self, M):
+        if self.low is None:
+            return np.zeros(len(M), dtype=bool)
+        return ((M < self.low - NOVELTY_MARGIN) | (M > self.high + NOVELTY_MARGIN)).any(axis=1)
 
     @classmethod
-    def fit(cls, df, max_false_alarm=MAX_FALSE_ALARM):
+    def fit(cls, df, max_false_alarm=MAX_FALSE_ALARM, prefilter=PREFILTER):
         X = build_features(df.reset_index(drop=True))
         if len(X) < MIN_SAMPLES:
             raise ValueError(f"need at least {MIN_SAMPLES} connections to learn the baseline, got {len(X)}")
         # القيم الشائعة فقط (اكثر من 0.5%)، والنادرة تروح لـ "other"
         categories = {c: [v for v, n in X[c].value_counts().items() if n / len(X) >= 0.005] for c in CATEGORICAL}
         M = _matrix(X, categories)
+        M_all = M
+        if prefilter:
+            # فلتر سلامة: حتى بعد ما نشيل اللي يشك بيه الموديل والمراقب، الأغرب 2% من فترة التعلّم ممكن يكونن
+            # هجوم ما يعرفه احد. نشيلهن قبل ما يتعلّم "الطبيعي"، حتى ما يدخلن بخط الأساس
+            pre = IsolationForest(n_estimators=100, max_samples=min(len(M), 4096), random_state=7).fit(M)
+            s = -pre.score_samples(M)
+            M = M[s < np.quantile(s, 1 - prefilter)]
         model = IsolationForest(n_estimators=200, max_samples=min(len(M), 4096), random_state=42).fit(M)
-        scores = -model.score_samples(M)  # أعلى = أغرب
+        # الحد على كل بيانات التعلّم (مو المفلترة): لو انحسب بعد ما نشيل الأغرب 2% ينزل، والإنذار الكاذب يصير ~3%
+        # بدل 1% (قسناها على IoT-23). الموديل يتعلّم من المفلترة، والحد يحافظ على نسبة الإنذار المطلوبة
+        scores = -model.score_samples(M_all)  # أعلى = أغرب
         threshold = float(np.quantile(scores, 1 - max_false_alarm))
-        return cls(model, categories, threshold, len(X))
+        low, high = np.quantile(M, 0.001, axis=0), np.quantile(M, 0.999, axis=0)
+        return cls(model, categories, threshold, len(X), low, high)
 
     def anomaly_scores(self, df):
-        X = build_features(df.reset_index(drop=True))
-        return -self.model.score_samples(_matrix(X, self.categories))
+        """درجة الغرابة؛ الاتصال الجديد كلياً (برة كل اللي انشاف) ياخذ درجة فوق الحد."""
+        df = df.reset_index(drop=True)
+        X = build_features_fast(df.to_dict("records")) if len(df) <= 64 else build_features(df)
+        M = _matrix(X, self.categories)
+        scores = -self.model.score_samples(M)
+        return np.where(self.novel(M), np.maximum(scores, self.threshold + 0.1), scores)
 
     def is_anomalous(self, df):
         return self.anomaly_scores(df) >= self.threshold

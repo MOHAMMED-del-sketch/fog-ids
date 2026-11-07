@@ -59,7 +59,37 @@ def make_cert(hosts):
     print("run with:  set FOG_SSL_CERT=certs\\cert.pem & set FOG_SSL_KEY=certs\\key.pem & python run_server.py")
 
 
+DANGEROUS = {"create-user", "disable-user", "rotate-key", "enroll-mfa", "revoke-all", "purge", "rollback"}
+
+
+def elevated():
+    """root بلينكس / Administrator بويندوز."""
+    if hasattr(os, "geteuid"):
+        return os.geteuid() == 0
+    try:
+        import ctypes
+        return bool(ctypes.windll.shell32.IsUserAnAdmin())
+    except Exception:
+        return False
+
+
+def guard(command):
+    """هذي الأوامر تتجاوز الدخول و MFA، فبالإنتاج تحتاج صلاحيات root/Administrator، وكلها تنبّه وتنسجل."""
+    if command not in DANGEROUS:
+        return
+    if os.getenv("FOG_ENV", "") == "production" and not elevated():
+        sys.exit(f"'{command}' bypasses API authentication: in production run it as root/Administrator "
+                 "(sudo python manage.py ...)")
+    import getpass
+    import notifier
+    who = f"cli:{getpass.getuser()}"
+    notifier.notify(f"cli_{command.replace('-', '_')}", f"manage.py {command} run on the server by {who}",
+                    {"command": command, "args": sys.argv[2:3]}, who, wait=True)
+
+
 def main(args):
+    if args:
+        guard(args[0])
     store = storage.get_store()
     if len(args) == 3 and args[0] == "create-user":
         key = store.add_user(args[1], args[2])

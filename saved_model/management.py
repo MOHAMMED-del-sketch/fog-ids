@@ -13,12 +13,17 @@ from typing import Literal
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 
+import os
+
 import fog_crypto
+import notifier
 import security
 import storage
 from security import require
 
 router = APIRouter()
+SINGLE_ADMIN_MODE = os.getenv("FOG_SINGLE_ADMIN_MODE", "") == "1"
+TIMELOCK_HOURS = float(os.getenv("FOG_TIMELOCK_HOURS", "24"))
 # api.py و phishing_api.py يسجلون هنا الفحص الآلي وتطبيق الموافقة لكل نوع، حتى ما يصير import دائري
 AUTO_CHECKS = {}  # kind -> fn(payload) -> {"block": bool, "reasons": [...]}
 APPLIERS = {}  # kind -> fn(payload, store)
@@ -63,6 +68,9 @@ def auth_token(data: TokenRequest, user=Depends(require("viewer", need_mfa=False
             raise HTTPException(429, "too many wrong codes - MFA locked for 15 minutes")
         if not fog_crypto.verify_totp(secret, data.code):
             security.mfa_failed(user["name"])
+            if security.mfa_locked(user["name"]):
+                notifier.notify("mfa_locked", f"MFA locked for '{user['name']}' after repeated wrong codes "
+                                "(someone may have their API key)", {"name": user["name"]}, user["name"])
             raise HTTPException(401, "wrong or missing authenticator code")
         mfa = True
     token = fog_crypto.issue_token(user["name"], user["role"], mfa, store.security_epoch())
@@ -113,6 +121,8 @@ def rotate_own_key(user=Depends(require("viewer", need_mfa=False))):
 def revoke_all(user=Depends(require("admin"))):
     """زر الطوارئ عند الشك بتسريب: كل المفاتيح والتوكنات تبطل (عدا اللي ضغط الزر، حتى ما ينقفل النظام)."""
     revoked = storage.get_store().revoke_all_keys(except_name=user["name"])
+    notifier.notify("kill_switch", f"{user['name']} revoked all API keys and tokens ({len(revoked)} users)",
+                    {"revoked": revoked}, user["name"])
     return {"revoked": revoked, "note": "every other user needs a new key: POST /users/{name}/rotate"}
 
 
@@ -137,6 +147,9 @@ def create_user(data: NewUser, user=Depends(require("admin", allow_bootstrap=Tru
         raise HTTPException(400, f"could not create user: {type(error).__name__}")
     if user.get("bootstrap"):
         security.consume_bootstrap()
+    if data.role == "admin":
+        notifier.notify("admin_created", f"new admin '{data.name}' created by {user['name']}",
+                        {"name": data.name, "via": user.get("via")}, user["name"])
     return {"name": data.name, "role": data.role, "api_key": key,
             "note": "save this key now - it is stored hashed and cannot be shown again. "
                     "Admins: enroll MFA next (POST /auth/mfa/enroll)."}
@@ -214,6 +227,17 @@ def list_labels(status: str | None = "pending", user=Depends(require("analyst"))
     return storage.get_store().list_labels(status)
 
 
+# لازم قبل /labels/{label_id}/{decision}: FastAPI يطابق بالترتيب، وإلا "cancel" ينقرا كـ decision
+@router.post("/labels/{label_id}/cancel")
+def cancel_label(label_id: int, user=Depends(require("admin"))):
+    """يلغي موافقة مؤجلة (وضع admin الوحيد) قبل ما تتطبق."""
+    if not storage.get_store().review_label(label_id, "cancelled", user["name"], from_status="scheduled"):
+        raise HTTPException(404, "no scheduled label with this id")
+    notifier.notify("scheduled_approval_cancelled", f"{user['name']} cancelled scheduled label #{label_id}",
+                    {"label_id": label_id}, user["name"])
+    return {"label_id": label_id, "status": "cancelled"}
+
+
 @router.post("/labels/{label_id}/{decision}")
 def review_label(label_id: int, decision: Literal["approve", "reject"], data: Review | None = None,
                  user=Depends(require("admin"))):
@@ -221,17 +245,42 @@ def review_label(label_id: int, decision: Literal["approve", "reject"], data: Re
     label = store.get_label(label_id)
     if label is None or label["status"] != "pending":
         raise HTTPException(404, "no pending label with this id")
-    if label["proposed_by"] == user["name"]:
-        raise HTTPException(403, "four-eyes rule: someone else must review your own proposal")
-    if decision == "approve" and (label["auto_check"] or {}).get("block") and not (data and data.override):
+    override = bool(decision == "approve" and data and data.override)
+    if decision == "approve" and (label["auto_check"] or {}).get("block") and not override:
         raise HTTPException(409, {"message": "automatic check rejected this sample; send {\"override\": true} "
                                              "only if you are sure", "auto_check": label["auto_check"]})
+    own = label["proposed_by"] == user["name"]
+    if own and decision == "approve":
+        if not SINGLE_ADMIN_MODE:
+            raise HTTPException(403, "four-eyes rule: someone else must review your own proposal "
+                                     "(organisations with one admin: FOG_SINGLE_ADMIN_MODE=1)")
+        # admin وحيد: الموافقة تتأجل بقفل زمني وتنبيه فوري. لو حسابه مسروق، صاحبه يلحق يلغيها
+        apply_after = time.time() + TIMELOCK_HOURS * 3600
+        if not store.review_label(label_id, "scheduled", user["name"], apply_after=apply_after):
+            raise HTTPException(409, "already reviewed")
+        notifier.notify("single_admin_approval", f"{user['name']} approved their own training label #{label_id}; "
+                        f"it applies in {TIMELOCK_HOURS:g}h unless cancelled (POST /labels/{label_id}/cancel)",
+                        {"label_id": label_id, "kind": label["kind"], "override": override}, user["name"])
+        return {"label_id": label_id, "status": "scheduled", "apply_after": apply_after, "overridden": override}
     if not store.review_label(label_id, "approved" if decision == "approve" else "rejected", user["name"]):
         raise HTTPException(409, "already reviewed")
     if decision == "approve":
         APPLIERS[label["kind"]](label["payload"], store)
-    return {"label_id": label_id, "status": "approved" if decision == "approve" else "rejected",
-            "overridden": bool(decision == "approve" and data and data.override)}
+    if override:
+        notifier.notify("override_approval", f"{user['name']} approved label #{label_id} although the automatic "
+                        "check rejected it", {"label_id": label_id, "auto_check": label["auto_check"]}, user["name"])
+    return {"label_id": label_id, "status": "approved" if decision == "approve" else "rejected", "overridden": override}
+
+
+def apply_due_labels(store):
+    """تنطلب من الصيانة الدورية: يطبق الموافقات المؤجلة اللي خلص قفلها."""
+    applied = []
+    for label in store.due_labels():
+        if label["kind"] in APPLIERS and store.review_label(label["id"], "approved", label["reviewed_by"],
+                                                            from_status="scheduled"):
+            APPLIERS[label["kind"]](label["payload"], store)
+            applied.append(label["id"])
+    return applied
 
 
 # ========== التدقيق والاحتفاظ ==========
@@ -244,7 +293,17 @@ def audit(limit: int = 100, user=Depends(require("admin"))):
 @router.get("/audit/verify")
 def audit_verify(user=Depends(require("admin"))):
     security.flush_audit()
-    return storage.get_store().verify_audit()
+    result = storage.get_store().verify_audit()
+    if not result["ok"]:
+        notifier.notify("audit_tampering", f"audit log integrity check FAILED at row {result['broken_at_id']}",
+                        result, user["name"])
+    return result
+
+
+@router.get("/security/events")
+def security_events(user=Depends(require("admin"))):
+    """آخر التنبيهات الأمنية بهذي العملية (السجل الكامل بالتدقيق: security:*)."""
+    return list(reversed(notifier.SENT))
 
 
 @router.post("/retention/purge")

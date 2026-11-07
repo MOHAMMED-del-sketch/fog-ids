@@ -16,6 +16,11 @@ os.environ.update({
     "FOG_BASELINE_REFIT_HOURS": "0",
     "FOG_API_KEY": "",
     "FOG_REDIS_URL": "",
+    "FOG_DEBERTA": "0",  # الموديل 740 MB ما موجود بالـ CI؛ الطبقة تنختبر ببدائل بـ test_hardening
+    "FOG_AUDIT_ANCHOR": "",
+    "FOG_ALERT_WEBHOOK": "",
+    "FOG_SINGLE_ADMIN_MODE": "",
+    "FOG_ENV": "",
     "GUARD_SECRETS": "",
     "PYTHONIOENCODING": "utf-8",
 })

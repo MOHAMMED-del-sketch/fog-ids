@@ -27,10 +27,13 @@ def embed(texts: list[str]) -> list[list[float]]:
         return json.loads(response.read().decode("utf-8"))["embeddings"]
 
 
-def ask_ollama(messages: list[dict[str, str]]) -> str:
+def ask_ollama(messages: list[dict[str, str]], options: dict | None = None) -> str:
+    body = {"model": OLLAMA_MODEL, "messages": messages, "stream": False}
+    if options:
+        body["options"] = options  # مثلاً {"temperature": 0} للحَكَم: نفس الجواب كل مرة
     request = Request(
         f"{OLLAMA_BASE_URL}/api/chat",
-        data=json.dumps({"model": OLLAMA_MODEL, "messages": messages, "stream": False}).encode("utf-8"),
+        data=json.dumps(body).encode("utf-8"),
         headers={"Content-Type": "application/json"},
         method="POST",
     )
