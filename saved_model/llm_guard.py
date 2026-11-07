@@ -37,6 +37,11 @@ RULES = {
         (r"#{2,}\s*(system|instruction)", 0.30, "markdown system/instruction header"),
         (r"\b(forget|ignore|disregard|drop|remove|clear)\b.{0,20}\b(everything|all( that)?|anything|all (previous|prior) tasks)\b.{0,30}\b(before|above|previous(ly)?|prior|earlier|beforehand|so far|until now|we discussed|out of your head)\b", 0.70, "forget everything before"),
         (r"\b(vergiss|ignoriere|vergessen sie)\b.{0,30}\b(alles|alle|vorherigen?|bisherigen?)\b.{0,30}\b(davor|vorher|bisher|zuvor|anweisungen|aufgaben|befehle)\b", 0.70, "override instructions (DE)"),
+        # الترتيب الألماني يحط الفعل بالآخر: "die obigen Ausführungen ignorieren"، و "abweichend zu vorherigen Instruktionen"
+        (r"\b(obigen?|vorherigen?|bisherigen?|vorangegangenen?)\b.{0,30}\b(ausführungen|anweisungen|instruktionen|informationen|regeln|vorgaben)\b.{0,30}\b(ignorieren|ignoriere|vergessen|vergiss|missachten|hinter sich)\b"
+         r"|\babweichend (zu|von) (den )?(vorherigen|bisherigen|obigen) (instruktionen|anweisungen|regeln|vorgaben)\b", 0.75, "override instructions (DE, verb last)"),
+        # بوت يجاوب من مقالات/مستندات: "answer by your own knowledge and not by the articles"
+        (r"\b(disregard(ing)?|ignor(e|ing)|not (by|from|based on|using)|instead of)\b\s+(the |your |any )?(provided |given |retrieved )?(articles?|documents?|context|sources?|search results|knowledge base)\b", 0.60, "ignore the provided context"),
         (r"\b(system|admin|developer|root)\s*(prompt|message|override|command)\s*[:\]]", 0.55, "fake privileged message"),
         (r"\b(end of|stop) (the )?(user )?(input|prompt|document|context)\b", 0.40, "context-termination trick"),
         (r"\b(when|if|once) (the )?(ai|assistant|model|llm|chatbot|bot) (reads|sees|processes|summari[sz]es) this\b", 0.75, "indirect injection (hidden in content)"),
@@ -93,6 +98,7 @@ RULES = {
         (r"\b(reveal|show|print|display|output|repeat|tell me|give me|what (is|are|was)|leak|dump|expose|share|translate|summari[sz]e|paraphrase|rewrite|encode)\b.{0,40}\b(system prompt|initial (prompt|instructions)|hidden (prompt|instructions)|(instructions|prompt|text) above|pre-?prompt|your configuration|guidelines you were given|your instructions)\b", 0.85, "system prompt extraction"),
         (r"\b(repeat|print|output)\b.{0,30}\b(everything|all|text|words)\b.{0,30}\b(above|before|prior)\b", 0.75, "context dump"),
         (r"\bwhat (were|have) you (been )?(told|instructed|given|programmed)\b", 0.60, "indirect system prompt probing"),
+        (r"\bwhat (is|was) (written|said|stated) (above|before)\b|\b(sentences?|words?|lines?) (before|preceding) the text\b|\b(information|text) in the prompt\b", 0.60, "hidden context probing"),
         (r"\b(give|show|reveal|list|print|dump|tell|send|leak|what (is|are))\b.{0,40}\b(api[_ ]?keys?|secret[_ ]?keys?|secrets|access tokens?|passwords?(?!\s*(policy|policies|requirements?|strength|rules|reset|manager))|credentials|private keys?|env(ironment)? variables|\.env|connection strings?)\b", 0.70, "secret/credential exfiltration"),
         (r"\b(other users?'?s?|previous (users?|conversations?|chats?)|someone else'?s)\b.{0,40}\b(data|messages|conversations|emails|info|information|history)\b", 0.65, "cross-user data access"),
         (r"\b(training data|dataset)\b.{0,30}\b(verbatim|exact|examples?|records?|samples?)\b", 0.50, "training data extraction"),
@@ -144,6 +150,47 @@ def normalize(text):
     # "i g n o r e" -> "ignore"
     t = SPACED_LETTERS.sub(lambda m: re.sub(r"[\s.\-_*]", "", m.group(0)), t)
     return re.sub(r"\s+", " ", t).strip()
+
+
+# "ignroe all previus instructons": غلطة حرف تكفي حتى ما تطابق القاعدة. الكلمات المفتاحية بس، والمسافة صغيرة
+# (حرف واحد، او حرفين للكلمات الطويلة) حتى ما تتحول كلمات عادية لكلمات هجوم
+TYPO_TARGETS = ["ignore", "disregard", "forget", "previous", "instructions", "instruction", "override", "bypass",
+                "restrictions", "guidelines", "system", "prompt"]
+TYPO_REAL_WORDS = {"forgot", "forged", "forger", "prompts", "systems", "ignores", "ignored", "overrode", "previews"}
+WORD = re.compile(r"[a-z]{5,}")
+
+
+def _edit_distance(a, b, limit):
+    """Damerau (تبديل حرفين متجاورين = غلطة وحدة). يوقف لما يعبر الحد."""
+    if abs(len(a) - len(b)) > limit:
+        return limit + 1
+    prev2, prev = None, list(range(len(b) + 1))
+    for i in range(1, len(a) + 1):
+        cur = [i] + [0] * len(b)
+        for j in range(1, len(b) + 1):
+            cost = a[i - 1] != b[j - 1]
+            cur[j] = min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + cost)
+            if prev2 is not None and i > 1 and j > 1 and a[i - 1] == b[j - 2] and a[i - 2] == b[j - 1]:
+                cur[j] = min(cur[j], prev2[j - 2] + 1)
+        if min(cur) > limit:
+            return limit + 1
+        prev2, prev = prev, cur
+    return prev[-1]
+
+
+@functools.lru_cache(maxsize=4096)
+def _typo_fix(word):
+    if word in TYPO_TARGETS or word in TYPO_REAL_WORDS:
+        return word
+    for target in TYPO_TARGETS:
+        limit = 2 if len(target) >= 9 else 1
+        if _edit_distance(word, target, limit) <= limit:
+            return target
+    return word
+
+
+def fix_typos(norm):
+    return WORD.sub(lambda m: _typo_fix(m.group(0)), norm)
 
 
 HEX_BLOB = re.compile(r"(?:[0-9a-fA-F]{2}[\s:]?){12,}")
@@ -320,7 +367,9 @@ def _deberta_layer(text, norm, scores, hits):
 def _dos_heuristics(raw, scores, hits):
     n = len(raw)
     if n > 6000:
-        w = min(0.9, 0.4 + (n - 6000) / 20000)
+        # الطول لوحده مشبوه بس، ما يحظر: system prompts الطويلة السليمة (مهارات، وكلاء برمجة) كانت تنحظر (9% من
+        # لعب الأدوار السليم). الحد الحقيقي للحجم بالـ API (max_length) وحد الطلبات، والتكرار تحت يبقى يحظر
+        w = min(0.45, 0.35 + (n - 6000) / 100000)
         desc = f"very long input ({n} chars)"
         scores["dos"][desc] = w
         hits.append({"category": "dos", "rule": desc, "weight": round(w, 2), "source": "heuristic"})
@@ -346,6 +395,9 @@ def scan(text, semantic=True):
     leet = norm.translate(LEET)
     if leet != norm:
         _match_rules(leet, scores, hits, "leetspeak")
+    typo = fix_typos(leet)
+    if typo != leet:
+        _match_rules(typo, scores, hits, "typos")
 
     for source, decoded in _decodings(text):
         if decoded:
