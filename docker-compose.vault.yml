@@ -1,0 +1,73 @@
+# مفاتيح التشفير من HashiCorp Vault بدل ملف .env:
+#   V="docker compose -f docker-compose.yml -f docker-compose.vault.yml"
+#   $V run --rm vault-setup certs   ->   $V up -d vault   ->   $V run --rm vault-setup init
+#   احذف مفاتيح FOG_*_KEY من .env   ->   $V up -d
+# التفاصيل بـ saved_model/vault_setup.py. بعد كل إعادة تشغيل للـ Vault:  $V run --rm vault-setup unseal
+#
+# الخدمات تدخل بـ AppRole (توكن ساعة، قراءة مسار FOG بس). الـ secret_id بملف يقراه مستخدم fog بس، مو بمتغير بيئة.
+# حدود هذا الإعداد: الـ Vault على نفس السيرفر. يحمي من تسريب .env والنسخ الاحتياطية وصور الحاويات، بس اللي عنده
+# root على السيرفر يقدر يقرا الـ secret_id. للفصل الكامل: Vault على جهاز ثاني (init-existing) او auto-unseal بـ KMS.
+
+x-vault-client: &vault-client
+  VAULT_ADDR: https://vault:8200
+  VAULT_CACERT: /vault-tls/ca.crt
+  FOG_VAULT_PATH: secret/data/fog-ids
+  VAULT_ROLE_ID_FILE: /vault-creds/role_id
+  VAULT_SECRET_ID_FILE: /vault-creds/secret_id
+
+services:
+  vault:
+    image: hashicorp/vault:1.18.3
+    cap_add: [IPC_LOCK]        # يمنع المفاتيح بالذاكرة تنكتب على swap
+    # الشهادة تنسخ من الـ volume وتصير ملك مستخدم vault قبل التشغيل
+    entrypoint:
+      - sh
+      - -c
+      - >-
+        mkdir -p /vault/config/tls &&
+        cp /vault-tls/vault.crt /vault-tls/vault.key /vault/config/tls/ &&
+        cp /vault-src/vault.hcl /vault/config/vault.hcl &&
+        chown -R vault:vault /vault/config && chmod 600 /vault/config/tls/vault.key &&
+        exec docker-entrypoint.sh server
+    volumes:
+      - "./vault/vault.hcl:/vault-src/vault.hcl:ro"
+      - "vault-tls:/vault-tls:ro"
+      - "vault-file:/vault/file"
+    restart: unless-stopped
+
+  # أداة الإعداد (ما تشتغل ويا up): certs / init / init-existing / unseal / status
+  vault-setup:
+    build: .
+    profiles: ["vault-setup"]
+    user: root                 # تكتب الشهادات وملفات AppRole وتعطيها لمستخدم fog
+    env_file: .env
+    environment:
+      <<: *vault-client
+    entrypoint: ["python", "vault_setup.py"]
+    volumes:
+      - "vault-tls:/vault-tls"
+      - "vault-creds:/vault-creds"
+      - "${VAULT_KEYS_DIR:-./vault/init}:/vault-init"
+
+  api:
+    environment:
+      <<: *vault-client
+    volumes:
+      - "vault-tls:/vault-tls:ro"
+      - "vault-creds:/vault-creds:ro"
+    depends_on:
+      vault: {condition: service_started}
+
+  phishing:
+    environment:
+      <<: *vault-client
+    volumes:
+      - "vault-tls:/vault-tls:ro"
+      - "vault-creds:/vault-creds:ro"
+    depends_on:
+      vault: {condition: service_started}
+
+volumes:
+  vault-tls:
+  vault-creds:
+  vault-file:

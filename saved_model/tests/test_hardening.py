@@ -187,6 +187,7 @@ class VaultStub(http.server.BaseHTTPRequestHandler):
 
 
 def test_key_from_vault(monkeypatch):
+    monkeypatch.setattr(fog_crypto, "_vault_cache", {})
     server = http.server.HTTPServer(("127.0.0.1", 0), VaultStub)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     monkeypatch.setenv("VAULT_ADDR", f"http://127.0.0.1:{server.server_port}")
@@ -194,6 +195,124 @@ def test_key_from_vault(monkeypatch):
     monkeypatch.setenv("FOG_VAULT_PATH", "secret/data/fog")
     assert fog_crypto._load_key("FOG_TEST_VAULT_KEY", "unused.key") == b"v" * 32
     server.shutdown()
+
+
+VAULT_KEYS = {k: base64.b64encode(bytes([i]) * 32).decode()
+              for i, k in enumerate(["FOG_DATA_KEY", "FOG_JWT_KEY", "FOG_AUDIT_KEY", "FOG_BACKUP_KEY"], 1)}
+
+
+class AppRoleVault(http.server.BaseHTTPRequestHandler):
+    """Vault وهمي بـ TLS حقيقي: دخول AppRole وقراءة KV v2."""
+    def _reply(self, code, body):
+        self.send_response(code)
+        self.end_headers()
+        self.wfile.write(json.dumps(body).encode())
+
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if self.path == "/v1/auth/approle/login" and body == {"role_id": "role-1", "secret_id": "s3cret"}:
+            return self._reply(200, {"auth": {"client_token": "short-lived"}})
+        self._reply(400, {"errors": ["invalid role or secret ID"]})
+
+    def do_GET(self):
+        if self.headers.get("X-Vault-Token") == "short-lived" and self.path == "/v1/secret/data/fog-ids":
+            return self._reply(200, {"data": {"data": VAULT_KEYS, "metadata": {"version": 1}}})
+        self._reply(403, {"errors": ["permission denied"]})
+
+    def log_message(self, *a):
+        pass
+
+
+@pytest.fixture
+def approle_vault(tmp_path, monkeypatch):
+    import ssl
+    import vault_setup
+    vault_setup.make_certs(str(tmp_path), ["localhost", "127.0.0.1"])
+    server = http.server.HTTPServer(("127.0.0.1", 0), AppRoleVault)
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.load_cert_chain(tmp_path / "vault.crt", tmp_path / "vault.key")
+    server.socket = ctx.wrap_socket(server.socket, server_side=True)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    (tmp_path / "secret_id").write_text("s3cret\n")
+    for k in VAULT_KEYS:
+        monkeypatch.delenv(k, raising=False)
+    monkeypatch.delenv("VAULT_TOKEN", raising=False)
+    monkeypatch.setenv("VAULT_ADDR", f"https://127.0.0.1:{server.server_port}")
+    monkeypatch.setenv("VAULT_CACERT", str(tmp_path / "ca.crt"))
+    monkeypatch.setenv("FOG_VAULT_PATH", "secret/data/fog-ids")
+    monkeypatch.setenv("VAULT_ROLE_ID", "role-1")
+    monkeypatch.setenv("VAULT_SECRET_ID_FILE", str(tmp_path / "secret_id"))
+    monkeypatch.setattr(fog_crypto, "PRODUCTION", True)
+    monkeypatch.setattr(fog_crypto, "_keys", {})
+    monkeypatch.setattr(fog_crypto, "_vault_cache", {})
+    yield tmp_path
+    server.shutdown()
+
+
+def test_production_keys_from_vault_with_approle_over_tls(approle_vault):
+    fog_crypto.require_keys()
+    assert fog_crypto._load_key("FOG_AUDIT_KEY", "audit.key") == bytes([3]) * 32
+    assert fog_crypto.decrypt(fog_crypto.encrypt("سر")) == "سر"
+    assert not list(approle_vault.glob("*.key.*"))
+
+
+def test_vault_wrong_secret_id_refuses_to_start(approle_vault):
+    (approle_vault / "secret_id").write_text("stolen-or-revoked")
+    with pytest.raises(SystemExit, match="FOG_DATA_KEY"):
+        fog_crypto.require_keys()
+
+
+def test_vault_tls_is_verified(approle_vault, tmp_path_factory, monkeypatch):
+    """شهادة من CA ثاني (مثلاً Vault مزيف بالنص) = رفض، حتى لو كل شي ثاني صحيح."""
+    import vault_setup
+    other = tmp_path_factory.mktemp("other-ca")
+    vault_setup.make_certs(str(other), ["localhost"])
+    monkeypatch.setenv("VAULT_CACERT", str(other / "ca.crt"))
+    with pytest.raises(SystemExit, match="CERTIFICATE_VERIFY_FAILED"):
+        fog_crypto.require_keys()
+
+
+def test_vault_rejects_plain_http_to_remote_hosts(monkeypatch):
+    monkeypatch.setattr(fog_crypto, "_vault_cache", {})
+    monkeypatch.setenv("VAULT_ADDR", "http://vault.company.local:8200")
+    monkeypatch.setenv("FOG_VAULT_PATH", "secret/data/fog-ids")
+    with pytest.raises(ValueError, match="https"):
+        fog_crypto._vault_secret("FOG_DATA_KEY")
+
+
+def test_vault_setup_never_overwrites_existing_keys(monkeypatch, tmp_path):
+    """مفتاح موجود بالـ Vault ما ينكتب فوقه (البيانات المشفرة بيه تضيع)؛ الناقص ينتقل من .env او يتولد."""
+    import vault_setup
+    calls = []
+
+    def fake_vault(path, token=None, body=None):
+        calls.append((path, body))
+        if path == "sys/mounts":
+            return {"secret/": {}}
+        if path == "sys/auth":
+            return {"approle/": {}}
+        if path == "secret/data/fog-ids" and body is None:
+            return {"data": {"data": {"FOG_DATA_KEY": "old"}}}
+        if path.endswith("role-id"):
+            return {"data": {"role_id": "r"}}
+        if path.endswith("secret-id"):
+            return {"data": {"secret_id": "s"}}
+        return {}
+
+    monkeypatch.setattr(vault_setup, "vault", fake_vault)
+    monkeypatch.setenv("FOG_VAULT_PATH", "secret/data/fog-ids")
+    monkeypatch.setenv("FOG_DATA_KEY", base64.b64encode(b"n" * 32).decode())
+    monkeypatch.setenv("FOG_JWT_KEY", base64.b64encode(b"j" * 32).decode())
+    for k in ("FOG_AUDIT_KEY", "FOG_BACKUP_KEY"):
+        monkeypatch.delenv(k, raising=False)
+    vault_setup.configure("admin", str(tmp_path), owner=None)
+    written = [b for p, b in calls if p == "secret/data/fog-ids" and b][0]["data"]
+    assert written["FOG_DATA_KEY"] == "old"                                   # ما تغيّر
+    assert written["FOG_JWT_KEY"] == base64.b64encode(b"j" * 32).decode()    # انتقل من .env
+    assert len(base64.b64decode(written["FOG_AUDIT_KEY"])) == 32             # تولّد
+    policy = [b for p, b in calls if p == "sys/policies/acl/fog-ids"][0]["policy"]
+    assert '"read"' in policy and "update" not in policy and "create" not in policy
+    assert (tmp_path / "secret_id").read_text() == "s"
 
 
 def test_production_refuses_local_key_files(monkeypatch):

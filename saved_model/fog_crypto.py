@@ -29,20 +29,63 @@ _keys = {}
 PRODUCTION = os.getenv("FOG_ENV", "") == "production"
 
 
+_vault_cache = {}
+
+
+def _read_file(path):
+    with open(path, encoding="utf-8") as f:
+        return f.read().strip()
+
+
+def _vault_request(addr, path, token=None, body=None):
+    import json
+    import ssl
+    import urllib.request
+    cafile = os.getenv("VAULT_CACERT", "")
+    context = ssl.create_default_context(cafile=cafile or None)  # شهادة Vault من CA داخلي: نثق بيه هو بس
+    headers = {"X-Vault-Token": token} if token else {}
+    data = json.dumps(body).encode() if body is not None else None
+    req = urllib.request.Request(f"{addr.rstrip('/')}/v1/{path.strip('/')}", data=data, headers=headers)
+    https = addr.startswith("https://")
+    with urllib.request.urlopen(req, timeout=10, context=context if https else None) as r:  # nosec B310 - https او localhost بس
+        return json.loads(r.read())
+
+
+def _vault_token(addr):
+    """الدخول للـ Vault، بالترتيب:
+    AppRole (VAULT_ROLE_ID + VAULT_SECRET_ID_FILE): الطريقة المعتمدة للخدمات. التوكن قصير وينسحب، وصلاحيته قراءة
+                 مسار FOG IDS بس. والـ secret_id بملف مو بمتغير بيئة (المتغيرات تبين بـ docker inspect و /proc).
+    VAULT_TOKEN_FILE او VAULT_TOKEN: توكن ثابت (للتجربة)."""
+    role_id = os.getenv("VAULT_ROLE_ID", "") or (os.getenv("VAULT_ROLE_ID_FILE") and _read_file(os.environ["VAULT_ROLE_ID_FILE"]))
+    if role_id:
+        secret_id = _read_file(os.environ["VAULT_SECRET_ID_FILE"])
+        return _vault_request(addr, "auth/approle/login", body={"role_id": role_id, "secret_id": secret_id})["auth"]["client_token"]
+    if os.getenv("VAULT_TOKEN_FILE"):
+        return _read_file(os.environ["VAULT_TOKEN_FILE"])
+    return os.getenv("VAULT_TOKEN", "")
+
+
+def vault_configured():
+    return bool(os.getenv("VAULT_ADDR") and os.getenv("FOG_VAULT_PATH"))
+
+
 def _vault_secret(name):
-    """HashiCorp Vault (KV v2) بدون مكتبات: VAULT_ADDR, VAULT_TOKEN, FOG_VAULT_PATH (مثل secret/data/fog-ids).
-    المفتاح بالـ Vault بنفس اسم المتغير (FOG_DATA_KEY ...). بهيج المفاتيح مو على نفس السيرفر ويا القاعدة."""
-    addr, token, path = os.getenv("VAULT_ADDR", ""), os.getenv("VAULT_TOKEN", ""), os.getenv("FOG_VAULT_PATH", "")
-    if not (addr and token and path):
+    """HashiCorp Vault (KV v2) بدون مكتبات: VAULT_ADDR, FOG_VAULT_PATH (مثل secret/data/fog-ids) + طريقة دخول فوق.
+    المفتاح بالـ Vault بنفس اسم المتغير (FOG_DATA_KEY ...). بهيج المفاتيح مو على نفس السيرفر ويا القاعدة.
+    تنقرأ كلها بطلب واحد وتبقى بذاكرة العملية بس (ما تنكتب على القرص). اذا الـ Vault مقفول (sealed) او ما يرد
+    او الدخول فشل: خطأ، فالخادم بالإنتاج ما يشتغل (require_keys)."""
+    if not vault_configured():
         return None
+    addr, path = os.environ["VAULT_ADDR"], os.environ["FOG_VAULT_PATH"]
     if not addr.startswith("https://") and not addr.startswith(("http://127.0.0.1", "http://localhost")):
         raise ValueError("VAULT_ADDR must be https://")
-    import json
-    import urllib.request
-    req = urllib.request.Request(f"{addr.rstrip('/')}/v1/{path.strip('/')}", headers={"X-Vault-Token": token})
-    with urllib.request.urlopen(req, timeout=10) as r:  # nosec B310 - محصور بـ https فوق
-        data = json.loads(r.read())["data"]
-    return data.get("data", data).get(name)
+    if "data" not in _vault_cache:
+        token = _vault_token(addr)
+        if not token:
+            raise RuntimeError("VAULT_ADDR is set but no Vault login (VAULT_ROLE_ID + VAULT_SECRET_ID_FILE, or VAULT_TOKEN_FILE)")
+        data = _vault_request(addr, path, token=token)["data"]
+        _vault_cache["data"] = data.get("data", data)
+    return _vault_cache["data"].get(name)
 
 
 def _load_key(env, filename):

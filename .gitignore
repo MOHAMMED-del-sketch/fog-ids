@@ -33,3 +33,6 @@ saved_model/garak_runs/
 
 # الموديل القديم (62 MB) ما يستخدم بعد network_model_v2
 saved_model/model_type.pkl
+
+# مفاتيح فتح الـ Vault (vault_setup.py init --keys-file): تنقل اوفلاين وتنمسح
+vault/init/

@@ -79,3 +79,59 @@ jobs:
           docker compose exec -T api python manage.py verify-audit | grep "'ok': True"
       - if: failure()
         run: docker compose logs --tail 200
+
+  # المفاتيح من HashiCorp Vault حقيقي (docker-compose.vault.yml): تهيئة، نقل مفتاح موجود من .env، دخول AppRole
+  # بـ TLS، وإن النظام ما يشتغل والـ Vault مقفول، ويرجع يشتغل بعد الفتح
+  vault:
+    runs-on: ubuntu-latest
+    needs: test
+    env:
+      V: docker compose -f docker-compose.yml -f docker-compose.vault.yml
+    steps:
+      - uses: actions/checkout@v4
+      - name: configure (FOG_DATA_KEY only in .env, to test the migration)
+        run: |
+          {
+            echo "POSTGRES_PASSWORD=$(openssl rand -hex 16)"
+            echo "FOG_DATA_KEY=$(openssl rand -base64 32)"
+            echo "FOG_DOMAIN=localhost"
+          } > .env
+          grep FOG_DATA_KEY .env | cut -d= -f2- > /tmp/data_key
+      - run: $V build api
+      - run: $V run --rm vault-setup certs
+      - run: $V up -d vault
+      - name: wait for Vault
+        run: |
+          for i in $(seq 1 30); do $V run --rm vault-setup status && exit 0; sleep 2; done; exit 1
+      - run: mkdir -p vault/init && $V run --rm vault-setup init --keys-file /vault-init/unseal.json
+      - name: the existing FOG_DATA_KEY moved into Vault unchanged, then leaves .env
+        run: |
+          sed -i '/^FOG_DATA_KEY=/d' .env
+          if grep -q '_KEY=' .env; then echo "keys still in .env"; exit 1; fi
+          $V up -d api postgres redis caddy
+          for i in $(seq 1 90); do curl -skf -o /dev/null https://localhost/ && break; sleep 2; done
+          $V exec -T api python -c "import base64,fog_crypto; print(base64.b64encode(fog_crypto._load_key('FOG_DATA_KEY','x')).decode())" > /tmp/vault_key
+          diff /tmp/data_key /tmp/vault_key
+      - name: works with keys from Vault only
+        run: |
+          test "$(curl -sk -o /dev/null -w '%{http_code}' https://localhost/whoami)" = "401"
+          KEY=$($V exec -T -u root api python manage.py create-user ci analyst | grep -o 'fog_[A-Za-z0-9_-]*')
+          curl -skf https://localhost/whoami -H "X-API-Key: $KEY"
+          $V exec -T api python manage.py verify-audit | grep "'ok': True"
+      - name: sealed Vault = the API refuses to start (fail-closed)
+        run: |
+          $V restart vault
+          $V restart api
+          sleep 15
+          test "$(curl -sk -o /dev/null -w '%{http_code}' https://localhost/whoami)" = "502"
+          $V logs api | grep "refusing to start"
+      - name: unseal with 3 of 5 keys = back up
+        run: |
+          sudo jq -r '.unseal_keys[0:3][]' vault/init/unseal.json | $V run --rm -T vault-setup unseal
+          for i in $(seq 1 90); do
+            test "$(curl -sk -o /dev/null -w '%{http_code}' https://localhost/whoami)" = "401" && exit 0
+            sleep 2
+          done
+          exit 1
+      - if: failure()
+        run: $V logs --tail 100 vault api
