@@ -62,7 +62,8 @@ jobs:
             sleep 2
           done
       - name: rejects anonymous requests (fail-closed)
-        run: test "$(curl -sk -o /dev/null -w '%{http_code}' https://localhost/whoami)" = "401"
+        run: |
+          test "$(curl -sk -o /dev/null -w '%{http_code}' https://localhost/whoami)" = "401"
       - name: accepts a real user
         run: |
           KEY=$(docker compose exec -T api python manage.py create-user ci analyst | grep -o 'fog_[A-Za-z0-9_-]*')
@@ -70,6 +71,7 @@ jobs:
           curl -skf https://localhost/predict -H "X-API-Key: $KEY" -H 'Content-Type: application/json' \
             -d '{"dst_port":53,"proto":"udp","service":"dns","conn_state":"SF","src_pkts":1,"dst_pkts":1}'
       - name: audit chain on PostgreSQL
-        run: docker compose exec -T api python manage.py verify-audit | grep "'ok': True"
+        run: |
+          docker compose exec -T api python manage.py verify-audit | grep "'ok': True"
       - if: failure()
         run: docker compose logs --tail 200
