@@ -41,6 +41,9 @@ from starlette.concurrency import run_in_threadpool
 import fog_crypto
 import storage
 
+if fog_crypto.PRODUCTION:  # هنا مو بس run_server: حتى لو احد شغّل uvicorn مباشرة، ما يشتغل بدون المفاتيح
+    fog_crypto.require_keys()
+
 API_KEY = os.getenv("FOG_API_KEY", "")
 RATE_LIMIT = int(os.getenv("FOG_RATE_LIMIT", "60"))
 DEV_MODE = os.getenv("FOG_DEV_MODE", "") == "1"

@@ -202,6 +202,52 @@ def test_production_refuses_local_key_files(monkeypatch):
         fog_crypto._load_key("FOG_TEST_MISSING_KEY", "missing.key")
 
 
+def _production_without(monkeypatch, missing, bad=None):
+    monkeypatch.setattr(fog_crypto, "PRODUCTION", True)
+    monkeypatch.setattr(fog_crypto, "_keys", {})
+    for env in ("VAULT_ADDR", "VAULT_TOKEN", "FOG_VAULT_PATH"):
+        monkeypatch.delenv(env, raising=False)
+    for env in fog_crypto.REQUIRED_KEYS:
+        monkeypatch.setenv(env, base64.b64encode(os.urandom(32)).decode())
+    monkeypatch.delenv(missing, raising=False)
+    if bad:
+        monkeypatch.setenv(bad, base64.b64encode(b"short").decode())
+
+
+@pytest.mark.parametrize("missing", list(fog_crypto.REQUIRED_KEYS))
+def test_production_refuses_to_start_without_any_key(monkeypatch, missing):
+    _production_without(monkeypatch, missing)
+    with pytest.raises(SystemExit) as stop:
+        fog_crypto.require_keys()
+    assert missing in str(stop.value)
+
+
+def test_production_refuses_a_wrong_length_key(monkeypatch):
+    _production_without(monkeypatch, "FOG_UNUSED", bad="FOG_JWT_KEY")
+    with pytest.raises(SystemExit, match="FOG_JWT_KEY"):
+        fog_crypto.require_keys()
+
+
+def test_production_starts_with_all_keys(monkeypatch):
+    _production_without(monkeypatch, "FOG_UNUSED")
+    fog_crypto.require_keys()  # ما يرمي شي
+
+
+def test_server_process_exits_without_keys(tmp_path):
+    """من البداية للنهاية: عملية جديدة بالإنتاج تستورد security (مثل uvicorn) وتطلع فوراً بدون المفاتيح."""
+    import subprocess
+    import sys
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("FOG_", "VAULT_"))}
+    env.update(FOG_ENV="production", FOG_DATABASE_URL=f"sqlite:///{tmp_path / 'p.db'}",
+               FOG_SECRETS_DIR=str(tmp_path), PYTHONIOENCODING="utf-8")
+    here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    run = subprocess.run([sys.executable, "-c", "import security"], cwd=here, env=env,  # nosec B603
+                         capture_output=True, text=True, timeout=120)
+    assert run.returncode != 0
+    assert "refusing to start" in run.stderr and "FOG_AUDIT_KEY" in run.stderr
+    assert not [f for f in os.listdir(tmp_path) if f.endswith(".key")]  # ما انولد اي ملف مفتاح جنب القاعدة
+
+
 # ========== النسخ الاحتياطي ==========
 def test_encrypted_backup_roundtrip(fresh_store, tmp_path, monkeypatch):
     import backup

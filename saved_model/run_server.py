@@ -32,6 +32,9 @@ if __name__ == "__main__":
         sys.exit("FOG_WORKERS > 1 needs FOG_DATABASE_URL=postgresql+psycopg://... and FOG_REDIS_URL "
                  "(SQLite and in-memory state cannot be shared safely between processes)")
     sys.path.insert(0, HERE)
+    import fog_crypto
+    if fog_crypto.PRODUCTION:
+        fog_crypto.require_keys()  # رسالة واضحة قبل ما يبدي uvicorn
     uvicorn.run(target, app_dir=app_dir, host=os.getenv("FOG_HOST", "127.0.0.1"), workers=workers,
                 port=int(os.getenv("FOG_PORT", port)), ssl_certfile=cert, ssl_keyfile=key,
                 proxy_headers=True, forwarded_allow_ips=os.getenv("FOG_TRUSTED_PROXIES", "127.0.0.1"))

@@ -73,6 +73,28 @@ def _load_key(env, filename):
         return key
 
 
+REQUIRED_KEYS = {"FOG_DATA_KEY": "data.key", "FOG_JWT_KEY": "jwt.key", "FOG_AUDIT_KEY": "audit.key"}
+
+
+def key_problems():
+    """يحمّل كل المفاتيح هسه ويرجّع قائمة المشاكل (فاضية = كلشي تمام).
+    بدون هذا الفحص الخادم بالإنتاج يشتغل عادي ويخدم الطلبات وسجل التدقيق يضيع بصمت لحد ما ينطلب المفتاح."""
+    problems = []
+    for env, filename in REQUIRED_KEYS.items():
+        try:
+            _load_key(env, filename)
+        except Exception as error:  # ناقص، مو base64، طوله غلط، او Vault ما يرد
+            problems.append(f"{env}: {error}")
+    return problems
+
+
+def require_keys():
+    """بالإنتاج: الخادم ما يشتغل اذا اي مفتاح ناقص او غلط (fail-closed)."""
+    problems = key_problems()
+    if problems:
+        raise SystemExit("refusing to start - encryption keys are not usable:\n  " + "\n  ".join(problems))
+
+
 def encrypt(text):
     if text is None:
         return None
