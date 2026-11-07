@@ -48,7 +48,8 @@ def _vault_request(addr, path, token=None, body=None):
     req = urllib.request.Request(f"{addr.rstrip('/')}/v1/{path.strip('/')}", data=data, headers=headers)
     https = addr.startswith("https://")
     with urllib.request.urlopen(req, timeout=10, context=context if https else None) as r:  # nosec B310 - https او localhost بس
-        return json.loads(r.read())
+        raw = r.read()
+        return json.loads(raw) if raw.strip() else {}  # Vault يرد 204 بدون محتوى على اغلب الكتابات
 
 
 def _vault_token(addr):
