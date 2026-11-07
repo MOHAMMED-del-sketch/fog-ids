@@ -57,10 +57,12 @@ jobs:
       - run: docker compose up -d --build api postgres redis caddy
       - name: wait for the API
         run: |
-          for i in $(seq 1 60); do
-            curl -sk https://localhost/ && break
+          # -f: 502 من Caddy (الـ API بعده يشتغل) لازم يحسب فشل، مو نجاح
+          for i in $(seq 1 90); do
+            curl -skf -o /dev/null https://localhost/ && exit 0
             sleep 2
           done
+          echo "API did not come up"; exit 1
       - name: rejects anonymous requests (fail-closed)
         run: |
           test "$(curl -sk -o /dev/null -w '%{http_code}' https://localhost/whoami)" = "401"
