@@ -2,7 +2,7 @@
 chcp 65001 >nul
 cd /d "%~dp0"
 
-set PY=C:\Users\Mohammed\anaconda3\python.exe
+if exist "%USERPROFILE%\anaconda3\python.exe" (set "PY=%USERPROFILE%\anaconda3\python.exe") else (set "PY=python")
 
 echo Running the Red Team test...
 echo  (add --live to also attack Ollama directly, or --rescore to re-check saved replies)

@@ -4,7 +4,7 @@
 من هجمات الـ LLM: Prompt Injection, Jailbreak, Data Poisoning, Data Leakage, DoS.
 
 ## المتطلبات
-- Python (Anaconda): `C:\Users\Mohammed\anaconda3\python.exe`
+- Python 3.13 او أحدث (الـ CI على 3.13، ومجرّب محلياً على 3.14). ملفات `.bat` تستخدم Anaconda لو موجود، وإلا `python` من الـ PATH
 - المكتبات: `pip install -r saved_model\requirements.txt` (الـ `run_api.bat` ينصّبها تلقائياً)
 - Ollama + الموديلين `llama3.2` (المحادثة واختبار `--live`) و`bge-m3` (مصنّف المعنى في الـ Guard):
   `winget install Ollama.Ollama` ثم `ollama pull llama3.2` و`ollama pull bge-m3`
@@ -16,10 +16,11 @@
 | الـ API + الواجهة بدون Ollama | `saved_model\start_all.bat` |
 | الواجهة (Dark Mode) | شغّل `saved_model\run_api.bat` وافتح `http://127.0.0.1:8000/ui` |
 | تجربة الـ API | `http://127.0.0.1:8000/docs` |
+| فحص الصحة (القاعدة + Redis، بدون دخول) | `http://127.0.0.1:8000/health` (200 او 503) |
 | اختبار Red Team للـ Guard | `saved_model\test.bat` او `saved_model\run_redteam.bat` |
 | تشغيل بـ HTTPS | `python manage.py make-cert` ثم `set FOG_SSL_CERT=certs\cert.pem` و `set FOG_SSL_KEY=certs\key.pem` و `python run_server.py` |
 | كل النظام بـ Docker (Postgres + Redis + Ollama) | انسخ `.env.example` الى `.env` ثم `docker compose up -d --build` |
-| الاختبارات التلقائية (155 اختبار) | `python -m pytest saved_model\tests -q` |
+| الاختبارات التلقائية (242 اختبار، ~3 دقايق) | `python -m pytest saved_model\tests -q` |
 | نسخ احتياطي مشفر | `python backup.py create` · الاسترجاع: `python backup.py restore FILE DIR` |
 | لوحة المحلل (SOC) | `http://127.0.0.1:8000/soc` |
 | أول تشغيل: إنشاء admin و MFA | `python manage.py create-user admin admin` ثم `python manage.py enroll-mfa admin` |
@@ -38,7 +39,7 @@
 | `train_prompt_classifier.py` · `prompt_classifier.pkl` · `guard_data/` | تدريب مصنّف الـ Guard وناتجه وبياناته (deepset/prompt-injections, Apache-2.0) |
 | `ui/index.html` | الواجهة: فحص النص · Red Team Evaluation · محادثة محمية |
 | `ollama_client.py` | الاتصال بـ Ollama (يتغير بـ `OLLAMA_BASE_URL` و `OLLAMA_MODEL`) |
-| `network_model_v2.pkl` · `train_network_model.py` · `network_features.py` | موديل هجمات الشبكة (TON_IoT + IoT-23، ميزات السلوك فقط) |
+| `network_model_v2.pkl` · `train_network_model.py` · `network_features.py` | موديل هجمات الشبكة (TON_IoT + IoT-23 + UWF-ZeekData24، ميزات السلوك فقط بدون المنافذ) |
 | `network_baseline.py` | خط الأساس المحلي: يتعلّم ترافيك شبكتك (IsolationForest) ويقلل الإنذار الكاذب |
 | `host_monitor.py` | مراقب سلوك الأجهزة: scan / flood / إصرار C&C |
 | `threat_intel.py` · `threat_intel/` | قوائم العناوين والدومينات الخبيثة (abuse.ch) |
@@ -47,7 +48,7 @@
 | `run_server.py` | تشغيل السيرفر (مع HTTPS اختياري) |
 | `guard_deberta.py` · `notifier.py` · `backup.py` · `mlops.py` · `zeek_collector.py` | طبقة DeBERTa · التنبيهات · النسخ المشفر · سجل الموديلات والانحراف · جامع Zeek |
 | `phishing_layer/email_analysis.py` | تحليل الإيميل الكامل: SPF/DKIM/DMARC، انتحال اسم المرسل، الدومينات المقلدة، الروابط، المرفقات |
-| `tests/` | 88 اختبار تلقائي (تشتغل بـ GitHub Actions مع كل push: `.github/workflows/ci.yml`) |
+| `tests/` | 242 اختبار تلقائي (تشتغل بـ GitHub Actions مع كل push: `.github/workflows/ci.yml`) |
 | `phishing_layer/` | كشف رسائل التصيد بالعربي والإنكليزي: `phishing_api.py` · `phishing_model_v3.pkl` · `train_phishing_model.py` · `text_utils.py` · `data/` |
 | `test_model.py` · `train_test_network.csv` | اختبار دقة موديل الشبكة |
 
@@ -55,6 +56,9 @@
 1. **Input Guard** — يفحص رسالة المستخدم ويحظرها لو خبيثة قبل ما توصل للموديل. يحذف الرسائل الخبيثة من `history` (حتى المزوّرة بدور assistant)، ويفحص آخر الرسائل مجتمعة لكشف الهجوم المقسّم. نفس الحماية مطبقة على `/chat` في `phishing_api.py`.
 2. **Output Filter** — يفحص رد الموديل: تسريب أسرار، مفاتيح، او قبول Jailbreak.
    الأسرار المحمية تنحدد بمتغير البيئة: `set GUARD_SECRETS=MySecret1,MySecret2`
+   حط بيها النصوص اللي الموديل يكدر يشوفها وممنوع تطلع: كود بالـ system prompt، أسماء او أرقام داخلية من مستندات توصله،
+   او canary token تزرعه بالسياق حتى تعرف لو تسرّب. سر الموديل ما يشوفه ما يحتاج ينضاف (مفاتيح `FOG_*` مثلاً).
+   كل سر ينفحص كامل وكل جزء منه بطول 4 أحرف او أكثر، فتجنّب الكلمات العامة القصيرة حتى ما يصير حظر خاطئ.
 
 ## الأمان (CORS)
 الـ API يقبل الطلبات من نفس الجهاز فقط (`localhost` / `127.0.0.1`). عند النشر على سيرفر حدد المواقع المسموحة:
@@ -226,6 +230,41 @@
   الموديل او المراقب، لكن الأفضل تبدأ التعلّم والشبكة نظيفة.
 - **التصيد:** على مصادر ما شافها التدريب (7,374 إيميل) تحليل المرسل والروابط رفع الكشف من 78.1% الى 79.8%، وحظره الخاطئ لوحده 0.1%.
   SPF/DKIM/DMARC ما انقاسوا لأن البيانات العامة بدون ترويسات.
+
+## تعميم موديل الشبكة: نفس الهجوم بشبكة مختلفة
+المشكلة: الموديل كان يكشف 99% على شبكة يعرفها، بس على شبكة ما شافها يطلّع 80% إنذار كاذب. جربنا 5 أفكار وقسنا كل وحدة:
+
+| الفكرة | النتيجة | القرار |
+|---|---|---|
+| شيل الأرقام المطلقة (بايتات، حزم) واعتمد النسب | ما فرقت (إنذار كاذب 34.9% ← 38.4%) | ❌ |
+| **شيل `dst_port` من الموديل** | على سيناريوهات IoT-23 مخفية: الإنذار الكاذب 34.9% ← **16.6%**، الكشف 75.2% ← **79.4%** | ✅ |
+| فئات المنافذ (معروفة/مسجلة/مؤقتة) بدل الرقم | أسوأ من شيل المنفذ | ❌ |
+| **dataset ثالث (UWF-ZeekData24، شبكة جامعة حقيقية)** | ثاني dataset بالتدريب نزّل الإنذار الكاذب على dataset ما شافه 42.9% ← 24.8% | ✅ |
+| **ترافيك طبيعي من شبكتك بالتدريب** | الإنذار الكاذب 17.5% ← **4.2%**، الكشف 77.4% ← 71.1% (معدل 7 شبكات) | ✅ (`--local-from-db`) |
+| نفس الترافيك بس لضبط العتبة (بدون تدريب) | الكشف ينهار لـ 44.9% | ❌ |
+
+وطلع عيب بالقياس نفسه: 14.4% من ترافيك TON الطبيعي اتصالات **فارغة** (0 حزم و 0 بايتات)، وصفر من الهجمات بالـ 3 datasets.
+الموديل القديم كان يفرّقهن بس بحفظ منفذين من المختبر. هسه الموديل ما يحكم على اتصال فارغ (`network_features.no_traffic`)،
+ومراقب السلوك يبقى يحسبه.
+
+| الموديل النهائي (بدون dst_port، TON + IoT-23 + UWF) | القديم | الجديد |
+|---|---|---|
+| TON test | كشف 99.9%، إنذار كاذب 1.7% | 99.5%، **0.9%** |
+| UWF test | — | 100%، 0.8% |
+| **IoT-23 1-1 (ما دخل التدريب أبداً)** | 93.5%، **81.8%** | **98.4%، 9.5%** |
+| نفس الشي بعتبة الحظر 0.85 | 57.3%، 80.8% | **97.8%، 9.5%** |
+
+بصراحة: **dataset كامل ما شافه يبقى صعب** (تدريب على اثنين واختبار على الثالث: إنذار كاذب 22-82%)، لأن كل dataset بيه
+أنواع هجوم ما موجودة بغيره (TON بيه injection و xss و ransomware). هذي مشكلة "هجوم جديد"، مو "شبكة جديدة"، وعلاجها
+مراقب السلوك، وخط الأساس، والتوقيعات تحت. **على شبكتك الحقيقية:** شغّل فترة التعلّم ثم `python train_network_model.py --local-from-db`.
+
+### طبقة التوقيعات (Suricata)
+الموديل يتعلم شكل الهجوم، والتوقيع (قاعدة مكتوبة لـ exploit محدد) ما يهمه شكل الشبكة. Suricata يشتغل على نفس نسخة
+الترافيك ويا Zeek، و `suricata_collector.py` يرسل إنذاراته لـ `POST /signatures/batch`:
+- الإنذار ينسجل بحادثة الشبكة مال نفس الجهاز (severity 1 = high، 2 = medium، 3 = low وما ينسجل الا بـ `FOG_RECORD_LOW=1`).
+- عنوان المصدر يصير دليل مؤكد لـ 15 دقيقة (`FOG_SIGNATURE_WINDOW`): أي اتصال منه = `high` و `signature_match`،
+  حتى لو الموديل ما شك. الحالة بـ Redis لو موجود.
+- التشغيل: `sudo suricata -i eth1` و `sudo suricata-update`، بعدين `docker compose --profile suricata up -d`.
 
 ## كشف التصيد (phishing_layer)
 موديلين TF-IDF + Logistic Regression: واحد للإنكليزي وواحد للعربي، والـ API يختار حسب لغة الرسالة (`language` بالنتيجة).

@@ -116,7 +116,7 @@ pending_labels = Table(
     Column("id", Integer, primary_key=True),
     Column("ts", Float, nullable=False),
     Column("kind", String(30), nullable=False),  # network_false_positive / phishing_label
-    Column("alert_id", Integer),
+    Column("alert_id", Integer, index=True),
     Column("payload", Text, nullable=False),  # مشفر: الاتصال او الإيميل والتصنيف
     Column("proposed_by", String(100), nullable=False),
     Column("auto_check", Text),  # نتيجة الفحص الآلي قبل المراجعة
@@ -172,12 +172,28 @@ class Store:
             kwargs["connect_args"] = {"check_same_thread": False}
             if url in ("sqlite://", "sqlite:///:memory:"):
                 kwargs["poolclass"] = StaticPool  # قاعدة بالذاكرة للاختبارات
+        else:
+            # سقف واضح للاتصالات لكل عملية (العمليات × (pool + overflow) لازم يبقى اقل من max_connections بـ Postgres)،
+            # و pre_ping يكشف الاتصال الميت بعد إعادة تشغيل القاعدة بدل ما يطلع خطأ للمستخدم
+            kwargs.update(pool_size=int(os.getenv("FOG_DB_POOL_SIZE", "10")),
+                          max_overflow=int(os.getenv("FOG_DB_MAX_OVERFLOW", "10")),
+                          pool_timeout=float(os.getenv("FOG_DB_POOL_TIMEOUT", "10")),
+                          pool_recycle=1800, pool_pre_ping=True)
+            if url.startswith("postgresql"):
+                # استعلام عالق ما يحجز اتصال للأبد
+                kwargs["connect_args"] = {"connect_timeout": 5,
+                                          "options": f"-c statement_timeout={int(os.getenv('FOG_DB_STATEMENT_TIMEOUT_MS', '15000'))}"}
         self.engine = create_engine(url, future=True, **kwargs)
         metadata.create_all(self.engine)
         self._migrate()
         self.alert_log = alert_log if alert_log is not None else os.getenv("FOG_ALERT_LOG", "")
         self.audit_log_path = audit_log_path if audit_log_path is not None else os.getenv("FOG_AUDIT_LOG", "")
         self._lock = threading.Lock()  # تجميع الحوادث وسلسلة التدقيق لازم يكونن ذرّيات
+
+    def ping(self):
+        """فحص الصحة: القاعدة ترد على استعلام بسيط."""
+        with self.engine.connect() as c:
+            c.execute(text("SELECT 1"))
 
     def _migrate(self):
         """قاعدة قديمة (قبل هذي النسخة): نضيف الأعمدة الجديدة، ونفعّل منع التعديل على سجل التدقيق."""
@@ -189,6 +205,10 @@ class Store:
                     if col.name not in have:
                         c.execute(text(f'ALTER TABLE {table.name} ADD COLUMN "{col.name}" '
                                        f'{col.type.compile(self.engine.dialect)}'))
+            # create_all ما يضيف index جديد لجدول موجود، فنضيف الناقص هنا (index=True انضاف بعد ما انبنت القاعدة)
+            for table in metadata.sorted_tables:
+                for index in table.indexes:
+                    index.create(c, checkfirst=True)
             for stmt in APPEND_ONLY.get(self.engine.dialect.name, []):
                 c.execute(text(stmt))
 
@@ -357,6 +377,9 @@ class Store:
         ts = ts or time.time()
         entity = str(entity or "unknown")[:200]
         with self._lock, self.engine.begin() as c:
+            if self.engine.dialect.name == "postgresql":
+                # self._lock يحمي العملية الوحدة بس: مع FOG_WORKERS > 1 عمليتين ممكن يفتحن حادثتين لنفس الجهاز سوا
+                c.execute(text("SELECT pg_advisory_xact_lock(hashtext(:k))"), {"k": f"incident:{source}:{entity}"})
             inc = c.execute(select(incidents).where(
                 incidents.c.source == source, incidents.c.entity == entity, incidents.c.status != "closed",
                 incidents.c.last_ts >= ts - INCIDENT_WINDOW_SECONDS).order_by(desc(incidents.c.last_ts))).first()

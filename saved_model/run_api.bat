@@ -2,13 +2,13 @@
 chcp 65001 >nul
 cd /d "%~dp0"
 
-set PY=C:\Users\Mohammed\anaconda3\python.exe
+if exist "%USERPROFILE%\anaconda3\python.exe" (set "PY=%USERPROFILE%\anaconda3\python.exe") else (set "PY=python")
 
 echo ============================
 echo    Network Attack Detector
 echo ============================
 echo Installing libraries (first time only)...
-"%PY%" -m pip install fastapi uvicorn pandas scikit-learn joblib >nul 2>&1
+"%PY%" -m pip install -r requirements.txt >nul 2>&1
 
 echo.
 echo Starting the API...

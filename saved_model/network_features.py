@@ -6,6 +6,10 @@
 - src_port رقم عشوائي يختاره نظام التشغيل، والموديل القديم كان يعتمد عليه (ثالث أهم ميزة) فتعلّم أرقام المختبر.
 - حقول DNS/HTTP/SSL (مثل user agent و uri) يكتبها المهاجم بنفسه، وما تتوفر بالترافيك المشفر او بسجلات conn فقط.
 لذلك نستخدم سلوك الاتصال فقط: الحجم، عدد الحزم، المدة، حالة الاتصال، والنسب بينها.
+
+dst_port يدخل خط الأساس المحلي (network_baseline) بس، مو الموديل المدرب (MODEL_FEATURES):
+بتجربة "سيناريو IoT-23 مخفي" المنفذ خلّى الموديل يحفظ منافذ مختبر TON. شيله نزّل الإنذار الكاذب على الشبكات
+الجديدة من 34.9% الى 16.6% ورفع الكشف من 75.2% الى 79.4%. الخدمة (service) تبقى، وهي اللي تهم فعلاً.
 """
 import numpy as np
 import pandas as pd
@@ -15,6 +19,7 @@ NUMERIC = ["dst_port", "duration", "src_bytes", "dst_bytes", "missed_bytes",
            "src_pkts", "src_ip_bytes", "dst_pkts", "dst_ip_bytes"]
 ENGINEERED = ["bytes_ratio", "pkts_ratio", "src_bytes_per_pkt", "dst_bytes_per_pkt", "pkts_per_sec", "no_reply"]
 FEATURES = CATEGORICAL + NUMERIC + ENGINEERED
+MODEL_FEATURES = [c for c in FEATURES if c != "dst_port"]  # مدخلات الموديل المدرب (شوف فوق)
 
 
 def build_features(df):
@@ -31,6 +36,13 @@ def build_features(df):
     X["pkts_per_sec"] = total_pkts / X["duration"].clip(lower=1e-3)
     X["no_reply"] = (X["dst_pkts"] == 0).astype(float)
     return X[FEATURES]
+
+
+def no_traffic(X):
+    """اتصال بدون ولا حزمة ولا بايت بالاتجاهين (Zeek يكتبه لما يشوف بس آخر الجلسة، OTH): ما بيه سلوك يحكم عليه
+    الموديل. بـ TON هذني 14.4% من الطبيعي وصفر من الهجمات بالـ 3 datasets، والموديل القديم كان يفرّقهن بس بحفظ
+    منفذين من المختبر. فالموديل ما يطلّع عليهن إنذار، ومراقب السلوك يبقى يحسبهن (فحص، محاولات فاشلة)."""
+    return ((X["src_pkts"] + X["dst_pkts"]) == 0) & ((X["src_bytes"] + X["dst_bytes"]) == 0)
 
 
 def _num(v):

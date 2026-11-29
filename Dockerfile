@@ -15,5 +15,5 @@ USER fog
 
 EXPOSE 8000 8001
 HEALTHCHECK --interval=30s --timeout=5s --retries=3 \
-    CMD python -c "import os,urllib.request,ssl;p=os.getenv('FOG_PORT','8000');s='https' if os.getenv('FOG_SSL_CERT') else 'http';urllib.request.urlopen(f'{s}://127.0.0.1:{p}/',context=ssl._create_unverified_context(),timeout=4)"
+    CMD python -c "import os,urllib.request,ssl;p=os.getenv('FOG_PORT','8000');h=os.getenv('FOG_HEALTH_PATH','/');s='https' if os.getenv('FOG_SSL_CERT') else 'http';urllib.request.urlopen(f'{s}://127.0.0.1:{p}{h}',context=ssl._create_unverified_context(),timeout=4)"
 CMD ["python", "run_server.py", "api"]

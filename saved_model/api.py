@@ -4,14 +4,15 @@ import threading
 import time
 from fastapi import Depends, FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, PlainTextResponse
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from typing import Literal
 import joblib
+import numpy as np
 import pandas as pd
 from host_monitor import make_monitor
-from network_features import CATEGORICAL, build_features, build_features_fast
+from network_features import CATEGORICAL, FEATURES, MODEL_FEATURES, build_features, build_features_fast, no_traffic
 from ollama_client import OLLAMA_MODEL, ask_ollama
 from llm_guard import guarded_chat, load_secrets, scan
 from redteam_dataset import CASES
@@ -21,7 +22,9 @@ import mlops
 import network_baseline
 import notifier
 import security
+import signatures
 import storage
+import waf
 from management import router as management_router
 from mlops import METRICS
 from security import require
@@ -76,9 +79,30 @@ REFIT_HOURS = float(os.getenv("FOG_BASELINE_REFIT_HOURS", "24"))  # 0 = التح
 FEEDBACK_SHARE = 0.10  # عينات المحللين ما تتجاوز 10% من بيانات خط الأساس، حتى لو انوافق عليها
 INTEL = ThreatIntel()
 monitor = make_monitor()
+SIGNATURES = signatures.make_evidence()  # إنذارات Suricata الحديثة لكل عنوان (/signatures/batch)
 # "low" = الموديل يشك بس الاتصال يشبه ترافيك الشبكة المعتاد. ما ينحفظ كإنذار إلا اذا طلبت
 RECORD_LOW = os.getenv("FOG_RECORD_LOW", "") == "1"
 MAX_BATCH = 1000
+
+# ========== سياسة القرار: 3 مستويات بدل عتبة وحدة ==========
+# الموديل الحالي (بدون dst_port، TON + IoT-23 + UWF) ثابت بين 0.5 و 0.92: على IoT-23 1-1 (ما شافها) بـ 0.85
+# الكشف 97.8% والإنذار الكاذب 9.5%. الموديل القديم بنفس العتبة كان ينزل لـ 57%، فلا تغيرها بدون قياس.
+#   p < REVIEW             -> allow
+#   REVIEW <= p < BLOCK    -> allow، بس الاتصال وميزاته ينكتبن بملف مراجعة (المنطقة الرمادية: هجمات فائتة محتملة)
+#   p >= BLOCK             -> الموديل لوحده يكفي كدليل هجوم (block)
+# السلوك والقوائم الخبيثة وخط الأساس يبقون يرفعون الخطورة مثل قبل (network_baseline.fuse).
+REVIEW_THRESHOLD = float(os.getenv("FOG_REVIEW_THRESHOLD", "0.50"))
+BLOCK_THRESHOLD = float(os.getenv("FOG_BLOCK_THRESHOLD", "0.85"))
+if not 0 < REVIEW_THRESHOLD <= BLOCK_THRESHOLD <= 1:
+    raise SystemExit(f"refusing to start - need 0 < FOG_REVIEW_THRESHOLD <= FOG_BLOCK_THRESHOLD <= 1 "
+                     f"(got {REVIEW_THRESHOLD}, {BLOCK_THRESHOLD})")
+# strict = "action" يرجع block للي يطبّق الحظر (WAF/firewall) · monitor = نكشف ونسجل نفس الشي بس action دايماً allow
+ENFORCEMENT_MODE = os.getenv("FOG_ENFORCEMENT_MODE", "strict").strip().lower()
+if ENFORCEMENT_MODE not in ("strict", "monitor"):
+    raise SystemExit(f"refusing to start - FOG_ENFORCEMENT_MODE must be strict or monitor (got {ENFORCEMENT_MODE!r})")
+# ملف JSON lines للمنطقة الرمادية. فارغ = ما نكتب
+REVIEW_LOG = os.getenv("FOG_REVIEW_LOG", os.path.join(HERE, "network_data", "gray_zone.jsonl"))
+REVIEW_LOCK = threading.Lock()
 
 app = FastAPI(title="FOG IDS - Network Attack Detector")
 # CORS: نقبل بس الطلبات من نفس الجهاز (localhost). لو نشرت المشروع، حدد المواقع المسموحة:
@@ -91,6 +115,8 @@ app.add_middleware(
     allow_methods=["GET", "POST"],
     allow_headers=["Content-Type", "X-API-Key", "Authorization"],
 )
+# الترتيب: الأخير يلف اللي قبله. فالطلب يمر: security (حد الطلبات، حجم الجسم) -> waf (قواعد ثم ML) -> المسار
+waf.install(app)
 security.install(app)
 app.include_router(management_router)
 
@@ -174,11 +200,20 @@ class FitRequest(BaseModel):
 
 FAST_PATH_ROWS = 64  # تحت هذا العدد: ميزات بدون pandas وترميز بقاموس (نفس النتيجة، اسرع بكثير للطلب المفرد)
 CATEGORY_CODES = [{v: float(i) for i, v in enumerate(cats)} for cats in NETWORK["encoder"].categories_]
+# ترتيب الأعمدة لازم يطابق التدريب. الموديل (HistGradientBoosting) ما يحتاج scaler، فالمعالجة كلها
+# build_features + الـ encoder المحفوظ. ملف موديل بميزات مختلفة = الخادم ما يشتغل بدل نتائج غلط بصمت
+_TRAINED_FEATURES = getattr(NETWORK["model"], "feature_names_in_", None)
+if _TRAINED_FEATURES is not None and list(_TRAINED_FEATURES) != MODEL_FEATURES:
+    raise SystemExit(f"refusing to start - network model features {list(_TRAINED_FEATURES)} != {MODEL_FEATURES} "
+                     "(retrain: python train_network_model.py)")
+NUMERIC_FEATURES = [c for c in FEATURES if c not in CATEGORICAL]
 
 
 def model_score(df):
     small = len(df) <= FAST_PATH_ROWS
     X = build_features_fast(df.to_dict("records")) if small else build_features(df)
+    # duration=Infinity مقبول بـ JSON و pydantic، بس الموديل يرفض inf (خطأ 500). نعامله مثل القيمة المفقودة
+    X[NUMERIC_FEATURES] = X[NUMERIC_FEATURES].replace([np.inf, -np.inf], 0.0)
     encoder = NETWORK["encoder"]
     unknown = [{c: X.at[i, c] for c, known in zip(CATEGORICAL, encoder.categories_) if X.at[i, c] not in known}
                for i in X.index]
@@ -188,17 +223,40 @@ def model_score(df):
             X[c] = [codes.get(v, -1.0) for v in X[c]]
     else:
         X[CATEGORICAL] = encoder.transform(X[CATEGORICAL])
-    proba = NETWORK["model"].predict_proba(X)
+    proba = NETWORK["model"].predict_proba(X[MODEL_FEATURES])
     classes = list(NETWORK["model"].classes_)
     normal = classes.index("normal")
     attack_types = [max((p, c) for p, c in zip(row, classes) if c != "normal")[1] for row in proba]
-    return 1 - proba[:, normal], attack_types, unknown
+    # اتصال بدون حزم ولا بايتات: ما بيه سلوك يحكم عليه الموديل (network_features.no_traffic)
+    scores = np.where(no_traffic(X).values, 0.0, 1 - proba[:, normal])
+    return scores, attack_types, unknown, X
+
+
+def model_tier(p):
+    return "block" if p >= BLOCK_THRESHOLD else "review" if p >= REVIEW_THRESHOLD else "allow"
+
+
+def log_gray_zone(conn, p, attack_type, features):
+    """سطر لكل اتصال بالمنطقة الرمادية. فشل الكتابة (قرص ممتلي، صلاحيات) ما يوقف الكشف."""
+    if not REVIEW_LOG:
+        return
+    line = json.dumps({"ts": time.time(), "conn_ts": conn.get("ts"), "src_ip": conn.get("src_ip"),
+                       "dst_ip": conn.get("dst_ip"), "attack_probability": round(p, 4),
+                       "likely_type": attack_type, "features": features, "connection": conn},
+                      ensure_ascii=False, default=str)
+    try:
+        with REVIEW_LOCK:
+            os.makedirs(os.path.dirname(REVIEW_LOG) or ".", exist_ok=True)
+            with open(REVIEW_LOG, "a", encoding="utf-8") as f:
+                f.write(line + "\n")
+    except OSError as error:
+        print(f"WARNING: gray-zone log not written: {error}", flush=True)
 
 
 # ========== كشف هجمات الشبكة ==========
 def analyze_connections(connections):
     df = pd.DataFrame(connections)
-    scores, types, unknown = model_score(df)
+    scores, types, unknown, X = model_score(df)
     baseline = BASELINE["model"]
     anomaly = baseline.anomaly_scores(df) if baseline is not None else [None] * len(df)
     store = storage.get_store()
@@ -206,34 +264,47 @@ def analyze_connections(connections):
     for i, conn in enumerate(connections):
         attack_probability = float(scores[i])
         METRICS.observe_score(attack_probability)
-        ml_attack = attack_probability >= NETWORK["threshold"]
+        tier = model_tier(attack_probability)
+        ml_attack = tier == "block"  # المنطقة الرمادية وحدها ما ترفع إنذار
+        if tier == "review":
+            log_gray_zone(conn, attack_probability, types[i], X.iloc[i].to_dict())
         behavior = None
         if conn.get("src_ip") and conn.get("ts") is not None:
             behavior = monitor.update(conn["src_ip"], conn.get("dst_ip") or "?", conn["dst_port"], conn["ts"],
                                       conn["dst_pkts"] > 0)
         intel = INTEL.match_ip(conn.get("src_ip"), conn.get("dst_ip"))
+        signature = SIGNATURES.match(conn.get("src_ip"), conn.get("dst_ip"), conn.get("ts"))
         anomalous = None if anomaly[i] is None else bool(anomaly[i] >= baseline.threshold)
-        severity = network_baseline.fuse(ml_attack, anomalous, behavior, intel)
+        severity = network_baseline.fuse(ml_attack, anomalous, behavior, intel, signature)
         # فترة التعلّم: نخزن بس الاتصالات اللي ما شك بيها اي شي، حتى المهاجم الموجود من قبل ما ينحسب "طبيعي"
-        if BASELINE["learning"] and not (ml_attack or behavior or intel):
+        if BASELINE["learning"] and tier == "allow" and not (behavior or intel or signature):
             store.add_baseline_sample(conn, "learning")
         if intel:
             prediction = "threat_intel_match"
+        elif signature:
+            prediction = "signature_match"
         elif behavior:
             prediction = behavior["behavior"]
         elif severity in ("medium", "high"):
             prediction = types[i] if ml_attack else "unknown_anomaly"
         else:
             prediction = "normal"
+        is_attack = severity in ("medium", "high")
+        decision = "block" if is_attack else "review" if tier == "review" else "allow"
         result = {
             "prediction": prediction,
             "attack_probability": f"{attack_probability * 100:.2f}%",
-            "is_attack": severity in ("medium", "high"),
+            "is_attack": is_attack,
+            # decision = حكم السياسة · action = اللي يطبّقه الـ WAF/firewall (بوضع monitor ما نحظر شي)
+            "decision": decision,
+            "action": "block" if decision == "block" and ENFORCEMENT_MODE == "strict" else "allow",
+            "enforcement_mode": ENFORCEMENT_MODE,
             # high: دليل مؤكد او الموديل والـ baseline متفقين · medium: دليل واحد · low: الموديل يشك بس الاتصال
             # يشبه ترافيك الشبكة المعتاد (غالباً إنذار كاذب)
             "severity": severity,
             "behavior_alert": behavior,
             "threat_intel": intel or None,
+            "signature": signature,
             "baseline": None if anomalous is None else {"anomalous": anomalous, "score": round(float(anomaly[i]), 4)},
         }
         if unknown[i]:
@@ -245,7 +316,7 @@ def analyze_connections(connections):
                 "network", prediction, severity, conn.get("src_ip") or "unknown",
                 {"dst_ip": conn.get("dst_ip"), "dst_port": conn["dst_port"],
                  "attack_probability": round(attack_probability, 4), "behavior": behavior, "threat_intel": intel,
-                 "baseline": result["baseline"], "connection": conn},
+                 "signature": signature, "baseline": result["baseline"], "connection": conn},
                 ts=conn.get("ts")))
         results.append(result)
     return results
@@ -261,7 +332,47 @@ def predict_batch(data: Batch, user=Depends(require("analyst"))):
     """لجامع سجلات Zeek (zeek_collector.py): لحد 1000 اتصال بطلب واحد."""
     results = analyze_connections([c.model_dump() for c in data.connections])
     return {"count": len(results), "alerts": sum(r["is_attack"] for r in results),
-            "results": [r for r in results if r["severity"] != "none"]}
+            "review": sum(r["decision"] == "review" for r in results),
+            "results": [r for r in results if r["severity"] != "none" or r["decision"] == "review"]}
+
+
+class SignatureAlert(BaseModel):
+    """إنذار Suricata بعد ما يحوّله suricata_collector.py (signatures.parse_eve)."""
+    ts: float | None = None
+    src_ip: str = Field(max_length=64)
+    dst_ip: str | None = Field(default=None, max_length=64)
+    src_port: int = 0
+    dst_port: int = 0
+    proto: str = Field(default="-", max_length=10)
+    signature: str = Field(max_length=300)
+    signature_id: int = 0
+    category: str = Field(default="", max_length=200)
+    severity: int = Field(default=3, ge=1, le=3)
+
+
+class SignatureBatch(BaseModel):
+    alerts: list[SignatureAlert] = Field(max_length=MAX_BATCH)
+
+
+@app.post("/signatures/batch")
+def signatures_batch(data: SignatureBatch, user=Depends(require("analyst"))):
+    """لجامع Suricata: كل إنذار ينسجل بحادثة الشبكة مال الجهاز، وعنوانه يصير دليل للاتصالات اللي بعده."""
+    store = storage.get_store()
+    recorded, results = 0, []
+    for a in data.alerts:
+        alert = a.model_dump()
+        severity = signatures.SEVERITY[alert["severity"]]
+        SIGNATURES.remember(alert)
+        METRICS.inc("fog_signature_alerts_total", {"severity": severity})
+        if severity == "low" and not RECORD_LOW:
+            continue
+        kind = f"signature: {alert['signature']}"[:100]
+        results.append(store.record_alert("network", kind, severity, alert["src_ip"], {
+            "dst_ip": alert["dst_ip"], "dst_port": alert["dst_port"], "proto": alert["proto"],
+            "signature": alert["signature"], "signature_id": alert["signature_id"], "category": alert["category"],
+            "engine": "suricata"}, ts=alert["ts"]))
+        recorded += 1
+    return {"count": len(data.alerts), "recorded": recorded, "results": results}
 
 
 # ========== الأربع عيون: فحص وتطبيق "إنذار كاذب" للشبكة ==========
@@ -274,6 +385,8 @@ def check_network_sample(payload):
         reasons.append(f"the trained model is {p * 100:.0f}% sure this is an attack")
     if INTEL.match_ip(conn.get("src_ip"), conn.get("dst_ip")):
         reasons.append("an address is on a threat-intel list")
+    if SIGNATURES.match(conn.get("src_ip"), conn.get("dst_ip"), conn.get("ts")):
+        reasons.append("a Suricata signature fired on this address around that time")
     if conn.get("src_ip") and any(i["entity"] == conn["src_ip"] for i in storage.get_store().list_incidents(
             status="open", source="network", min_severity="high")):
         reasons.append(f"{conn['src_ip']} has an open high-severity incident")
@@ -442,3 +555,33 @@ def soc():
 def home():
     return {"status": "Server is running ✅", "ui": "/ui", "soc": "/soc", "secrets_configured": bool(PROTECTED_SECRETS),
             "baseline_loaded": BASELINE["model"] is not None}
+
+
+def _redis_ping():
+    import redis
+    client = redis.Redis.from_url(os.environ["FOG_REDIS_URL"], socket_connect_timeout=2, socket_timeout=2)
+    try:
+        client.ping()
+    finally:
+        client.close()
+
+
+@app.get("/health")
+def health():
+    """للـ Docker / Load Balancer: 200 لو القاعدة (و Redis لو منضبط) ترد، و 503 لو لا.
+    بدون تفاصيل الخطأ: الـ endpoint مفتوح بدون دخول."""
+    checks = {}
+    try:
+        storage.get_store().ping()
+        checks["database"] = "ok"
+    except Exception:
+        checks["database"] = "down"
+    if os.getenv("FOG_REDIS_URL"):
+        try:
+            _redis_ping()
+            checks["redis"] = "ok"
+        except Exception:
+            checks["redis"] = "down"
+    healthy = all(v == "ok" for v in checks.values())
+    return JSONResponse({"status": "ok" if healthy else "unhealthy", "checks": checks},
+                        status_code=200 if healthy else 503)

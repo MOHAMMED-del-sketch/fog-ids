@@ -26,6 +26,7 @@ alerts.jsonl
 # البيانات الكبيرة: تتحمل من مصادرها (شوف DATA.md)
 saved_model/train_test_network.csv
 saved_model/network_data/
+saved_model/waf_data/
 saved_model/phishing_layer/data/
 saved_model/guard_data/external/
 saved_model/threat_intel/*.txt

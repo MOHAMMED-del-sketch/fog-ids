@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """كشف الشبكة: الموديل + مراقب السلوك + القوائم الخبيثة + خط الأساس (نافذة متحركة، تجميد وقت الحوادث، حد عينات المحللين)."""
+import json
 import os
 import time
 
@@ -31,6 +32,32 @@ def normal_traffic(n=400, seed=0):
             row.update(duration=float(rng.uniform(0.0003, 0.002)))
         rows.append(row)
     return pd.DataFrame(rows)
+
+
+def test_model_ignores_destination_port():
+    """dst_port خلّى الموديل يحفظ منافذ المختبر: نفس السلوك على منفذ ثاني لازم ياخذ نفس النتيجة."""
+    assert "dst_port" not in api.MODEL_FEATURES and list(api.NETWORK["model"].feature_names_in_) == api.MODEL_FEATURES
+    rows = pd.DataFrame([DNS_CONNECTION, {**DNS_CONNECTION, "dst_port": 51782}])
+    scores = api.model_score(rows)[0]
+    assert scores[0] == pytest.approx(scores[1])
+
+
+def test_empty_connection_is_not_a_model_alert():
+    """0 حزم و 0 بايتات بالاتجاهين: ما بيه سلوك. بـ TON هذني 14% من الطبيعي وصفر من الهجمات."""
+    empty = {**DNS_CONNECTION, "proto": "tcp", "service": "-", "conn_state": "OTH", "duration": 0.0, "src_bytes": 0,
+             "dst_bytes": 0, "src_pkts": 0, "dst_pkts": 0, "src_ip_bytes": 0, "dst_ip_bytes": 0, "dst_port": 10502}
+    r = client.post("/predict", json=empty).json()
+    assert r["attack_probability"] == "0.00%" and not r["is_attack"]
+
+
+def test_training_reads_local_normal_from_the_database(fresh_store):
+    import train_network_model
+    for i in range(3):
+        fresh_store.add_baseline_sample({**DNS_CONNECTION, "src_ip": f"10.5.0.{i}"}, "learning")
+    fresh_store.add_baseline_sample({**DNS_CONNECTION, "src_ip": "10.5.0.9"}, "feedback")
+    local = train_network_model.load_local_normal(from_db=True)
+    assert len(local) == 4 and set(local["attack_type"]) == {"normal"} and set(local["source"]) == {"local"}
+    assert train_network_model.features(local).shape == (4, len(api.MODEL_FEATURES))
 
 
 def test_predict_response_shape():
@@ -140,6 +167,61 @@ def test_sliding_window_and_feedback_cap(fresh_store, baseline_state):
         fresh_store.add_baseline_sample(dict(DNS_CONNECTION, dst_port=4444, proto="tcp"), "feedback")
     note = client.post("/baseline/fit", json={}).json()["note"]
     assert "300 learning + 30 approved feedback" in note  # حدها 10%
+
+
+@pytest.fixture
+def fixed_score(monkeypatch, baseline_state):
+    """الموديل يرجع احتمالية نحددها، حتى نختبر السياسة بدون ما نعتمد على شكل الموديل."""
+    real = api.model_score
+
+    def set_p(p):
+        def fake(df):
+            _, types, unknown, X = real(df)
+            return np.full(len(df), p), types, unknown, X
+        monkeypatch.setattr(api, "model_score", fake)
+    return set_p
+
+
+@pytest.mark.parametrize("p, decision, is_attack", [(0.2, "allow", False), (0.6, "review", False),
+                                                      (0.9, "block", True)])
+def test_three_tier_decision(fixed_score, p, decision, is_attack):
+    fixed_score(p)
+    r = client.post("/predict", json=DNS_CONNECTION).json()
+    assert (r["decision"], r["is_attack"], r["action"]) == (decision, is_attack, "block" if is_attack else "allow")
+
+
+def test_gray_zone_is_logged_with_features(fixed_score, monkeypatch, tmp_path):
+    log = tmp_path / "gray.jsonl"
+    monkeypatch.setattr(api, "REVIEW_LOG", str(log))
+    fixed_score(0.6)
+    rows = [dict(DNS_CONNECTION, src_ip="10.3.0.1", dst_ip=f"10.3.1.{i}", ts=7000.0 + i * 60) for i in range(3)]
+    r = client.post("/predict/batch", json={"connections": rows}).json()
+    assert r["review"] == 3 and r["alerts"] == 0 and len(r["results"]) == 3
+    lines = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
+    assert len(lines) == 3 and set(lines[0]["features"]) == set(api.FEATURES)
+    fixed_score(0.2)
+    client.post("/predict", json=DNS_CONNECTION)
+    assert len(log.read_text(encoding="utf-8").splitlines()) == 3  # allow ما ينكتب
+
+
+def test_gray_zone_log_failure_does_not_break_detection(fixed_score, monkeypatch, tmp_path):
+    monkeypatch.setattr(api, "REVIEW_LOG", str(tmp_path))  # مجلد مو ملف: الكتابة تفشل
+    fixed_score(0.6)
+    assert client.post("/predict", json=DNS_CONNECTION).json()["decision"] == "review"
+
+
+def test_monitor_mode_never_blocks(fixed_score, monkeypatch, fresh_store):
+    monkeypatch.setattr(api, "ENFORCEMENT_MODE", "monitor")
+    fixed_score(0.95)
+    r = client.post("/predict", json={**DNS_CONNECTION, "src_ip": "10.4.0.1"}).json()
+    assert r["decision"] == "block" and r["is_attack"] and r["action"] == "allow"
+    assert any(i["entity"] == "10.4.0.1" for i in fresh_store.list_incidents())  # الكشف والتسجيل نفسه
+
+
+def test_infinite_values_do_not_crash():
+    r = client.post("/predict", content=json.dumps({**DNS_CONNECTION, "duration": float("inf")}),
+                    headers={"Content-Type": "application/json"})
+    assert r.status_code in (200, 422)
 
 
 def test_metrics_endpoint():

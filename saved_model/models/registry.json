@@ -28,6 +28,68 @@
     0.000843,
     0.83319
    ],
+   "active": false
+  },
+  {
+   "version": 2,
+   "file": "network_model_v2.pkl",
+   "archive": "models\\archive\\network-v2.pkl",
+   "sha256": "c8c62aa190c66dd2bca2ed51c0ca5cb176eedfb57435d57d650511995b3402d5",
+   "trained_at": "2026-11-29T15:45:41.885511+00:00",
+   "metrics": {
+    "threshold": 0.920178729422727,
+    "iot23_holdout_recall": 0.9766,
+    "iot23_holdout_false_alarms": 0.0949
+   },
+   "data_sources": [
+    "TON_IoT train_test_network.csv",
+    "IoT-23 network_data/iot23",
+    "UWF-ZeekData24 network_data/uwf24"
+   ],
+   "notes": "behavior features without dst_port; TON + IoT-23 + UWF",
+   "reference_histogram": [
+    0.196995,
+    0.002994,
+    0.002845,
+    0.001638,
+    0.000938,
+    0.000849,
+    0.000804,
+    0.00137,
+    0.001311,
+    0.790257
+   ],
+   "active": false
+  },
+  {
+   "version": 3,
+   "file": "network_model_v2.pkl",
+   "archive": "models\\archive\\network-v3.pkl",
+   "sha256": "1f1fe0009e17a43237f29913fea719add2c2be26bc4b2fb30f2435cf2d01a5d5",
+   "trained_at": "2026-11-29T15:49:34.419649+00:00",
+   "metrics": {
+    "threshold": 0.7246046332706315,
+    "iot23_holdout_recall": 0.9844,
+    "iot23_holdout_false_alarms": 0.0952
+   },
+   "data_sources": [
+    "TON_IoT train_test_network.csv",
+    "IoT-23 network_data/iot23",
+    "UWF-ZeekData24 network_data/uwf24"
+   ],
+   "notes": "behavior features without dst_port; TON + IoT-23 + UWF",
+   "reference_histogram": [
+    0.241526,
+    0.002994,
+    0.002845,
+    0.001638,
+    0.000938,
+    0.000849,
+    0.000804,
+    0.00137,
+    0.001311,
+    0.745726
+   ],
    "active": true
   }
  ],
@@ -96,6 +158,89 @@
     "benign_tasks"
    ],
    "notes": "embeddings: bge-m3",
+   "reference_histogram": null,
+   "active": true
+  }
+ ],
+ "waf": [
+  {
+   "version": 1,
+   "file": "waf_model.pkl",
+   "archive": "models\\archive\\waf-v1.pkl",
+   "sha256": "9031d01c8d32a6ecc41310190ee35ddd8d5ca6e1ef4115467437867e09cc48d6",
+   "trained_at": "2026-11-17T15:09:57.747424+00:00",
+   "metrics": {
+    "rules_recall": 0.56369,
+    "rules_false_alarms": 0.00084,
+    "ml_recall": 0.99365,
+    "ml_false_alarms": 3e-05,
+    "combined_recall": 0.99411,
+    "combined_false_alarms": 0.00087,
+    "fog_requests_blocked": 0.0,
+    "review_rate_benign": 0.00053,
+    "ml_microseconds_per_request": 31.7,
+    "block_threshold": 0.9,
+    "review_threshold": 0.5
+   },
+   "data_sources": [
+    "Fwaf goodqueries/badqueries",
+    "fog_benign"
+   ],
+   "notes": "char 1-3 grams, 50000 features, LR C=10",
+   "reference_histogram": null,
+   "active": false
+  },
+  {
+   "version": 2,
+   "file": "waf_model.pkl",
+   "archive": "models\\archive\\waf-v2.pkl",
+   "sha256": "5e5e42cd092210e6fbe22bdcff0d0567b21b96ef08f588e3fd60160af64f6908",
+   "trained_at": "2026-11-17T15:11:32.183219+00:00",
+   "metrics": {
+    "rules_recall": 0.57104,
+    "rules_false_alarms": 0.0,
+    "ml_recall": 0.99048,
+    "ml_false_alarms": 3e-05,
+    "combined_recall": 0.99116,
+    "combined_false_alarms": 3e-05,
+    "fog_requests_blocked": 0.0,
+    "review_rate_benign": 0.00035,
+    "ml_microseconds_per_request": 9.8,
+    "block_threshold": 0.9,
+    "review_threshold": 0.5
+   },
+   "data_sources": [
+    "Fwaf goodqueries/badqueries",
+    "fog_benign"
+   ],
+   "notes": "char 1-3 grams, 50000 features, LR C=10",
+   "reference_histogram": null,
+   "active": false
+  },
+  {
+   "version": 3,
+   "file": "waf_model.pkl",
+   "archive": "models\\archive\\waf-v3.pkl",
+   "sha256": "27e35f50f3b700752bd9def059ff70de9437715cdc4e35cbdcb024d78f9ef93a",
+   "trained_at": "2026-11-17T15:14:43.948924+00:00",
+   "metrics": {
+    "rules_recall": 0.57444,
+    "rules_false_alarms": 0.0,
+    "ml_recall": 0.9932,
+    "ml_false_alarms": 0.0,
+    "combined_recall": 0.99388,
+    "combined_false_alarms": 0.0,
+    "fog_requests_blocked": 0.0,
+    "review_rate_benign": 0.00063,
+    "ml_microseconds_per_request": 17.3,
+    "block_threshold": 0.9,
+    "review_threshold": 0.5
+   },
+   "data_sources": [
+    "Fwaf goodqueries/badqueries",
+    "fog_benign"
+   ],
+   "notes": "char 1-3 grams, 50000 features, LR C=10",
    "reference_histogram": null,
    "active": true
   }

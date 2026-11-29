@@ -25,6 +25,7 @@ x-fog-env: &fog-env
   FOG_ALERT_LOG: /data/alerts.jsonl          # ECS JSON lines: وجّه Filebeat / Splunk forwarder عليه
   FOG_AUDIT_LOG: /data/audit.jsonl
   FOG_BASELINE_PATH: /data/network_baseline.pkl
+  FOG_REVIEW_LOG: /data/gray_zone.jsonl      # المنطقة الرمادية لموديل الشبكة (للمراجعة)
   FOG_SECRETS_DIR: /data/secrets
   FOG_ENV: production                        # يرفض توليد مفاتيح بملف محلي، و manage.py الخطير يحتاج root
   FOG_AUDIT_ANCHOR: /anchors/audit-anchors.jsonl
@@ -37,6 +38,11 @@ services:
     command: ["python", "run_server.py", "api"]
     environment:
       <<: *fog-env
+      # عدد العمليات: الموديلات CPU-bound، فكل عملية تاخذ نواة، وكل وحدة تفتح لحد pool+overflow اتصال بـ Postgres
+      # (الافتراضي 10+10)، فالعمليات × 20 لازم يبقى اقل من max_connections (100).
+      # الافتراضي 1: توكن التأسيس وقفل محاولات MFA بعدهم بذاكرة العملية، فمع اكثر من عملية ما يتشاركون
+      FOG_WORKERS: ${FOG_WORKERS:-1}
+      FOG_HEALTH_PATH: /health   # يفحص Postgres و Redis، مو بس إن العملية عايشة
 
   phishing:
     <<: *fog
@@ -51,7 +57,9 @@ services:
     environment:
       FOG_DOMAIN: ${FOG_DOMAIN:-localhost}
     volumes: ["./Caddyfile:/etc/caddy/Caddyfile:ro", "caddy-data:/data"]
-    depends_on: [api, phishing]
+    depends_on:
+      api: {condition: service_healthy}
+      phishing: {condition: service_started}
     restart: unless-stopped
 
   postgres:
@@ -99,6 +107,17 @@ services:
     command: ["python", "zeek_collector.py", "/zeek/conn.log", "--url", "http://api:8000"]
     env_file: .env
     volumes: ["${ZEEK_LOG_DIR:-./zeek-logs}:/zeek:ro"]
+    depends_on: [api]
+    restart: unless-stopped
+
+  # جامع Suricata (اختياري): docker compose --profile suricata up -d
+  # Suricata نفسه يشتغل على الجهاز ويا Zeek (نفس منفذ الـ mirror)، وهذا يقرأ eve.json ويرسل الإنذارات
+  suricata-collector:
+    build: .
+    profiles: ["suricata"]
+    command: ["python", "suricata_collector.py", "/suricata/eve.json", "--url", "http://api:8000"]
+    env_file: .env
+    volumes: ["${SURICATA_LOG_DIR:-./suricata-logs}:/suricata:ro"]
     depends_on: [api]
     restart: unless-stopped
 

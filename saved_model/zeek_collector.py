@@ -65,18 +65,19 @@ class Parser:
 
 
 class Sender:
-    def __init__(self, url, key, cacert=None):
+    def __init__(self, url, key, cacert=None, path="/predict/batch", field="connections"):
         if not url.startswith(("http://", "https://")):
             raise SystemExit("--url must start with http:// or https://")
         if url.startswith("http://") and not url.startswith(("http://127.0.0.1", "http://localhost", "http://api:")):
             print("WARNING: sending to the API over plain HTTP - the API key travels unencrypted", flush=True)
-        self.url = url.rstrip("/") + "/predict/batch"
+        self.url = url.rstrip("/") + path
+        self.field = field  # suricata_collector يرسل {"alerts": [...]} لـ /signatures/batch
         self.key = key
         # شهادة ذاتية التوقيع: نثق بيها هي بالذات (--cacert) بدل ما نطفي التحقق كلياً
         self.ctx = ssl.create_default_context(cafile=cacert) if cacert else None
 
     def send(self, batch):
-        body = json.dumps({"connections": batch}).encode("utf-8")
+        body = json.dumps({self.field: batch}).encode("utf-8")
         delay = 1
         while True:
             req = urllib.request.Request(self.url, data=body, method="POST", headers={

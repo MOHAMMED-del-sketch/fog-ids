@@ -55,7 +55,7 @@ WINDOW_SECONDS = 60
 ROLE_RANK = {"viewer": 1, "analyst": 2, "admin": 3}
 OIDC = {k: os.getenv(f"FOG_OIDC_{k.upper()}", "") for k in ("issuer", "audience", "jwks_url")}
 OIDC_ROLE_CLAIM = os.getenv("FOG_OIDC_ROLE_CLAIM", "fog_role")
-UNAUDITED = {"/", "/ui", "/soc", "/favicon.ico", "/metrics"}
+UNAUDITED = {"/", "/health", "/ui", "/soc", "/favicon.ico", "/metrics"}
 
 SECURITY_HEADERS = {
     "X-Content-Type-Options": "nosniff",

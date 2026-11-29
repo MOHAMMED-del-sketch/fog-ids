@@ -115,13 +115,13 @@ def load(path=BASELINE_PATH):
         return None
 
 
-def fuse(ml_attack, anomalous, behavior, intel):
+def fuse(ml_attack, anomalous, behavior, intel, signature=None):
     """يجمع الأدلة بمستوى خطورة واحد.
-    high   = دليل مؤكد (سلوك scan/flood/C&C، عنوان بقائمة خبيثة) او الموديل والـ baseline متفقين
+    high   = دليل مؤكد (سلوك scan/flood/C&C، عنوان بقائمة خبيثة، توقيع Suricata حديث) او الموديل والـ baseline متفقين
     medium = الموديل لوحده بدون baseline، او ترافيك غريب عن الشبكة ما يعرفه الموديل
     low    = الموديل يشك لكن الاتصال يشبه ترافيك الشبكة المعتاد (غالباً إنذار كاذب): يتسجل بدون تنبيه
     """
-    if behavior or intel:
+    if behavior or intel or signature:
         return "high"
     if anomalous is None:  # ماكو baseline بعد
         return "medium" if ml_attack else "none"

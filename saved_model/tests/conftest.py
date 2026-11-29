@@ -14,6 +14,8 @@ os.environ.update({
     "FOG_BASELINE_PATH": os.path.join(TMP, "baseline.pkl"),
     "FOG_SECRETS_DIR": os.path.join(TMP, "secrets"),
     "FOG_BASELINE_REFIT_HOURS": "0",
+    "FOG_REVIEW_LOG": os.path.join(TMP, "gray_zone.jsonl"),
+    "FOG_ENFORCEMENT_MODE": "strict",
     "FOG_API_KEY": "",
     "FOG_REDIS_URL": "",
     "FOG_DEBERTA": "0",  # الموديل 740 MB ما موجود بالـ CI؛ الطبقة تنختبر ببدائل بـ test_hardening

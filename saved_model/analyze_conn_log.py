@@ -15,7 +15,7 @@ import joblib
 import pandas as pd
 
 from host_monitor import HostMonitor
-from network_features import CATEGORICAL, build_features, iot23_type, read_zeek_labeled
+from network_features import CATEGORICAL, MODEL_FEATURES, build_features, iot23_type, no_traffic, read_zeek_labeled
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -42,11 +42,12 @@ def read_conn_log(path):
 
 def analyze(df):
     bundle = joblib.load(os.path.join(HERE, "network_model_v2.pkl"))
-    X = build_features(df)
+    X = build_features(df)[MODEL_FEATURES]
+    empty = no_traffic(X).values
     X[CATEGORICAL] = bundle["encoder"].transform(X[CATEGORICAL])
     proba = bundle["model"].predict_proba(X)
     normal = list(bundle["model"].classes_).index("normal")
-    df["ml_alert"] = (1 - proba[:, normal]) >= bundle["threshold"]
+    df["ml_alert"] = ((1 - proba[:, normal]) >= bundle["threshold"]) & ~empty
 
     df["ts"] = pd.to_numeric(df["ts"], errors="coerce")
     df = df.sort_values("ts")
