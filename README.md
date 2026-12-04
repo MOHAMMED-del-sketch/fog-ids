@@ -20,6 +20,7 @@
 | اختبار Red Team للـ Guard | `saved_model\test.bat` او `saved_model\run_redteam.bat` |
 | تشغيل بـ HTTPS | `python manage.py make-cert` ثم `set FOG_SSL_CERT=certs\cert.pem` و `set FOG_SSL_KEY=certs\key.pem` و `python run_server.py` |
 | كل النظام بـ Docker (Postgres + Redis + Ollama) | انسخ `.env.example` الى `.env` ثم `docker compose up -d --build` |
+| حاسبة سيرفر تراقب ترافيك الراوتر (Ubuntu + سويچ mirror + Zeek + Suricata) | `SERVER_SETUP.md` |
 | الاختبارات التلقائية (242 اختبار، ~3 دقايق) | `python -m pytest saved_model\tests -q` |
 | نسخ احتياطي مشفر | `python backup.py create` · الاسترجاع: `python backup.py restore FILE DIR` |
 | لوحة المحلل (SOC) | `http://127.0.0.1:8000/soc` |

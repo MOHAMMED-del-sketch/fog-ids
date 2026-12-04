@@ -1,8 +1,9 @@
 # تشغيل كل النظام بأمر واحد:
 #   1) انسخ .env.example الى .env وعبّي القيم (كلمة سر Postgres، مفاتيح التشفير، الدومين)
 #   2) docker compose up -d --build
-#   3) docker compose exec api python manage.py create-user admin admin
-#      docker compose exec api python manage.py enroll-mfa admin
+#   3) docker compose exec -u root api python manage.py create-user admin admin
+#      docker compose exec -u root api python manage.py enroll-mfa admin
+#      (-u root: FOG_ENV=production يخلي أوامر manage.py اللي تتجاوز الدخول تحتاج root)
 # كل شي يمر عبر Caddy (HTTPS): https://<FOG_DOMAIN>/soc · /ui · /docs   وكشف التصيد: /phishing/...
 # الخدمات الداخلية (API، Postgres، Redis، Ollama) ما مفتوحة برة الشبكة الداخلية.
 x-fog: &fog
