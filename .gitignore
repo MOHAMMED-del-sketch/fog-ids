@@ -22,6 +22,14 @@ saved_model/models/archive/
 *.db
 *.db-journal
 alerts.jsonl
+# سجلات التشغيل: التدقيق، مراسيه، المنطقة الرمادية (فيها عناوين ونشاط شبكتك)
+*.jsonl
+audit-anchors/
+*.token
+# خط الأساس المتعلّم من ترافيك شبكتك، وسجلات Zeek / Suricata المحلية
+network_baseline*.pkl
+zeek-logs/
+suricata-logs/
 
 # البيانات الكبيرة: تتحمل من مصادرها (شوف DATA.md)
 saved_model/train_test_network.csv
