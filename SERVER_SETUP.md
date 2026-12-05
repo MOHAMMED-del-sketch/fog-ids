@@ -152,6 +152,7 @@ nano .env
 |---|---|
 | `POSTGRES_PASSWORD` | كلمة سر طويلة عشوائية |
 | `FOG_DOMAIN` | عنوان السيرفر، مثلاً `192.168.1.50` (Caddy يسوي شهادة داخلية، والمتصفح يحذرك اول مرة: عادي) |
+| `FOG_DEFAULT_SNI` و `FOG_TLS` | `192.168.1.50` و `internal` (بدونهم الدخول بعنوان IP يطلع `tlsv1 alert internal error`) |
 | `FOG_ENFORCEMENT_MODE` | `monitor` بأول أسبوع (يكشف ويسجل بس) |
 | `FOG_LEARNING_MODE` | `1` بأول أسبوع (يتعلم ترافيك شبكتك الطبيعي) |
 | `GUARD_SECRETS` | لو تستخدم المحادثة: نص سري تحطه بسياق الموديل (شوف README) |

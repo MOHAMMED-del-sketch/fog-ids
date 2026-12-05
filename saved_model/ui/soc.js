@@ -43,11 +43,16 @@ async function start() {
   loadIncidents(); loadCards();
 }
 
+let tab = "incidents";
 document.querySelectorAll("[data-tab]").forEach(b => b.onclick = () => {
+  tab = b.dataset.tab;
   document.querySelectorAll("[data-tab]").forEach(x => x.classList.toggle("on", x === b));
-  ["incidents","labels","baseline","audit"].forEach(t => $("tab-" + t).classList.toggle("hidden", t !== b.dataset.tab));
-  ({ incidents: loadIncidents, labels: loadLabels, baseline: loadBaseline, audit: loadAudit })[b.dataset.tab]();
+  ["incidents","sites","labels","baseline","audit"].forEach(t => $("tab-" + t).classList.toggle("hidden", t !== tab));
+  ({ incidents: loadIncidents, sites: loadSites, labels: loadLabels, baseline: loadBaseline, audit: loadAudit })[tab]();
 });
+// شاشة عرض تبقى مفتوحة: الحوادث والمواقع تتحدث لحالها كل 30 ثانية
+setInterval(() => { if (!me || document.hidden) return; loadCards().catch(() => {});
+  if (tab === "incidents") loadIncidents().catch(() => {}); else if (tab === "sites") loadSites().catch(() => {}); }, 30000);
 $("refresh").onclick = loadIncidents; $("f-status").onchange = loadIncidents; $("f-source").onchange = loadIncidents;
 
 async function loadCards() {
@@ -137,6 +142,49 @@ async function loadLabels() {
     body.append(tr);
   }
 }
+
+const RISK = { high: "خطير", medium: "مشبوه", low: "انتباه", none: "ماكو مؤشر" };
+// "انتباه" مو أخضر: الأخضر يوحي إن الموقع آمن
+const riskBadge = (r) => { const b = el("span", RISK[r] || r, "sev " + ({ high: "high", medium: "medium", low: "warn" }[r] || "none")); return b; };
+$("s-refresh").onclick = () => loadSites(); $("s-device").onchange = () => loadSites();
+$("s-hours").onchange = () => loadSites(); $("s-risky").onchange = () => loadSites();
+
+async function loadSites() {
+  const q = new URLSearchParams({ hours: $("s-hours").value, limit: 500 });
+  if ($("s-device").value) q.set("src_ip", $("s-device").value);
+  if ($("s-risky").checked) q.set("risky", "true");
+  let data; try { data = await api("/sites?" + q); } catch (e) { return say(e.message, true); }
+  // الأجهزة: بطاقة لكل جهاز (تضغطها تشوف مواقعه بس)، والقائمة المنسدلة
+  const pick = $("s-device"), chosen = pick.value, cards = $("s-devices");
+  pick.replaceChildren(el("option", "كل الأجهزة")); pick.options[0].value = "";
+  cards.replaceChildren();
+  for (const d of data.devices) {
+    const o = el("option", d.src_ip); o.value = d.src_ip; pick.append(o);
+    const c = el("div", undefined, "card pick" + (d.risky ? " risky" : "") + (d.src_ip === chosen ? " sel" : ""));
+    c.append(el("b", d.risky ? `${d.risky} ⚠` : d.sites), el("span", `${d.src_ip} · ${d.sites} موقع` + (d.risky ? ` · ${d.risky} بيها خطورة` : "")));
+    c.onclick = () => { pick.value = d.src_ip === pick.value ? "" : d.src_ip; loadSites(); };
+    cards.append(c);
+  }
+  pick.value = chosen;
+  const body = $("sites"); body.replaceChildren();
+  if (!data.sites.length) { const tr = el("tr"); const td = el("td", "ماكو مواقع بهذي الفترة (تأكد إن جامع Zeek شغال)", "muted"); td.colSpan = 6; tr.append(td); body.append(tr); }
+  for (const s of data.sites) {
+    const tr = el("tr"); const r = el("td"); r.append(riskBadge(s.risk));
+    tr.append(el("td", time(s.last_ts)), el("td", s.src_ip), el("td", s.domain, "domain"), r, el("td", s.visits),
+      el("td", s.reasons.join(" · ") || "—", s.risk === "none" ? "muted" : ""));
+    body.append(tr);
+  }
+}
+
+$("s-check-btn").onclick = async () => {
+  const out = $("s-check-out"); out.replaceChildren();
+  const name = $("s-check").value.trim(); if (!name) return;
+  try {
+    const r = await api("/sites/check?domain=" + encodeURIComponent(name));
+    out.append(riskBadge(r.risk), el("span", ` ${r.domain} (${r.score}/100) `), el("span", r.reasons.join(" · ") || "ماكو علامة خطورة بالاسم ولا بالقوائم", "muted"));
+  } catch (e) { out.append(el("span", e.message, "err")); }
+};
+$("s-check").onkeydown = (e) => { if (e.key === "Enter") $("s-check-btn").click(); };
 
 async function loadBaseline() { try { $("baseline").textContent = JSON.stringify(await api("/baseline/status"), null, 2); } catch (e) { $("baseline").textContent = e.message; } }
 

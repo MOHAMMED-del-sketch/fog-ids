@@ -21,8 +21,8 @@ import secrets
 import threading
 import time
 
-from sqlalchemy import (Boolean, Column, Float, Integer, MetaData, String, Table, Text, create_engine, delete, desc,
-                        func, insert, inspect, select, text, update)
+from sqlalchemy import (Boolean, Column, Float, Integer, MetaData, String, Table, Text, case, create_engine, delete,
+                        desc, func, insert, inspect, select, text, update)
 from sqlalchemy.pool import StaticPool
 
 import fog_crypto
@@ -109,6 +109,16 @@ phishing_reports = Table(
     Column("subject", Text),  # مشفر
     Column("body", Text),  # مشفر
     Column("label", String(20), nullable=False),  # phishing / legit
+)
+# المواقع اللي تفتحها الأجهزة (اسم الموقع من DNS / TLS SNI / HTTP Host بسجلات Zeek) ودرجة خطورتها (site_risk.py)
+site_visits = Table(
+    "site_visits", metadata,
+    Column("id", Integer, primary_key=True),
+    Column("ts", Float, nullable=False, index=True),
+    Column("src_ip", String(64), nullable=False, index=True),
+    Column("domain", String(253), nullable=False, index=True),
+    Column("source", String(10), nullable=False),  # dns / tls / http
+    Column("score", Integer, nullable=False, index=True),  # 0-100 وقت الزيارة
 )
 # مبدأ الأربع عيون: اي تصنيف بشري يدخل التدريب يحتاج شخص ثاني يوافق عليه
 pending_labels = Table(
@@ -532,6 +542,38 @@ class Store:
         with self.engine.begin() as c:
             return c.execute(delete(baseline_samples).where(baseline_samples.c.ts < older_than)).rowcount
 
+    # ---------- المواقع اللي تفتحها الأجهزة ----------
+    def add_site_visits(self, rows):
+        """rows: [{ts, src_ip, domain, source, score}]"""
+        if rows:
+            with self.engine.begin() as c:
+                c.execute(insert(site_visits), [
+                    {"ts": r["ts"], "src_ip": str(r["src_ip"])[:64], "domain": str(r["domain"])[:253],
+                     "source": str(r["source"])[:10], "score": int(r["score"])} for r in rows])
+
+    def list_sites(self, since, src_ip=None, min_score=0, limit=300):
+        """زيارات كل جهاز مجمّعة حسب الموقع: عدد المرات، اول وآخر مرة، واعلى درجة. الأحدث اول."""
+        last = func.max(site_visits.c.ts).label("last_ts")
+        q = (select(site_visits.c.src_ip, site_visits.c.domain, func.count().label("visits"),
+                    func.min(site_visits.c.ts).label("first_ts"), last, func.max(site_visits.c.score).label("score"))
+             .where(site_visits.c.ts >= since)
+             .group_by(site_visits.c.src_ip, site_visits.c.domain).order_by(desc(last)).limit(limit))
+        if src_ip:
+            q = q.where(site_visits.c.src_ip == src_ip)
+        if min_score:
+            q = q.where(site_visits.c.score >= min_score)
+        with self.engine.connect() as c:
+            return [dict(r._mapping) for r in c.execute(q).all()]
+
+    def site_devices(self, since, risky_score=20):
+        """كل جهاز: كم موقع فتح، وكم واحد منها بيه علامة خطورة."""
+        risky = func.count(func.distinct(case((site_visits.c.score >= risky_score, site_visits.c.domain))))
+        q = (select(site_visits.c.src_ip, func.count(func.distinct(site_visits.c.domain)).label("sites"),
+                    func.count().label("visits"), risky.label("risky"), func.max(site_visits.c.ts).label("last_ts"))
+             .where(site_visits.c.ts >= since).group_by(site_visits.c.src_ip).order_by(desc("last_ts")))
+        with self.engine.connect() as c:
+            return [dict(r._mapping) for r in c.execute(q).all()]
+
     # ---------- بلاغات التصيد ----------
     def add_report(self, reporter, subject, body, label):
         with self.engine.begin() as c:
@@ -567,7 +609,9 @@ class Store:
             reports = c.execute(delete(phishing_reports).where(phishing_reports.c.ts < cutoff)).rowcount
             labels = c.execute(delete(pending_labels).where(pending_labels.c.ts < cutoff,
                                                             pending_labels.c.status != "pending")).rowcount
-        return {"alerts_redacted": redacted, "reports_deleted": reports, "labels_deleted": labels}
+            sites = c.execute(delete(site_visits).where(site_visits.c.ts < cutoff)).rowcount  # سجل تصفح = بيانات شخصية
+        return {"alerts_redacted": redacted, "reports_deleted": reports, "labels_deleted": labels,
+                "site_visits_deleted": sites}
 
 
 _store = None

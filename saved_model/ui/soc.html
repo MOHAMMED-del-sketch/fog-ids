@@ -24,12 +24,15 @@ input,select{background:var(--bg);color:var(--text);border:1px solid var(--line)
 .card{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:12px}
 .card b{display:block;font-size:22px}
 .card span{color:var(--muted);font-size:12px}
+.card.pick{cursor:pointer} .card.pick:hover,.card.sel{border-color:var(--accent)} .card.risky b{color:var(--high)}
+td.domain{direction:ltr;text-align:end;word-break:break-all}
 table{width:100%;border-collapse:collapse;background:var(--panel);border:1px solid var(--line);border-radius:8px;overflow:hidden}
 th,td{padding:8px 10px;border-bottom:1px solid var(--line);text-align:start;vertical-align:top}
 th{color:var(--muted);font-weight:600;font-size:12px}
 tr.click{cursor:pointer} tr.click:hover td{background:#1c2129}
 .sev{display:inline-block;padding:1px 8px;border-radius:10px;font-size:12px;font-weight:600;color:#0d1117}
 .sev.high{background:var(--high)} .sev.medium{background:var(--medium)} .sev.low{background:var(--low)} .sev.none{background:var(--none)}
+.sev{white-space:nowrap} .sev.warn{background:transparent;color:var(--medium);border:1px solid var(--medium)}
 pre{white-space:pre-wrap;word-break:break-word;background:var(--bg);border:1px solid var(--line);border-radius:6px;
 padding:10px;max-height:320px;overflow:auto;direction:ltr;text-align:left;font-size:12px}
 .muted{color:var(--muted)} .err{color:var(--high)} .row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
@@ -55,6 +58,7 @@ padding:10px;max-height:320px;overflow:auto;direction:ltr;text-align:left;font-s
     <div class="cards" id="cards"></div>
     <div class="tabs">
       <button data-tab="incidents" class="on">الحوادث</button>
+      <button data-tab="sites">المواقع</button>
       <button data-tab="labels">بانتظار الموافقة</button>
       <button data-tab="baseline">خط الأساس</button>
       <button data-tab="audit">التدقيق</button>
@@ -70,6 +74,24 @@ padding:10px;max-height:320px;overflow:auto;direction:ltr;text-align:left;font-s
       <table><thead><tr><th>#</th><th>الخطورة</th><th>المصدر</th><th>الجهة</th><th>النوع</th><th>إنذارات</th><th>آخر نشاط</th><th>الحالة</th></tr></thead>
         <tbody id="incidents"></tbody></table>
       <div id="detail"></div>
+    </section>
+    <section id="tab-sites" class="hidden">
+      <p class="muted">أسماء المواقع اللي فتحها كل جهاز (من سجلات Zeek)، وكل اسم ينفحص بقوائم المواقع الخبيثة وعلامات التصيد.
+        الفحص على الاسم بس، مو محتوى الصفحة، فـ "ماكو مؤشر" ما يعني الموقع آمن أكيد.</p>
+      <div class="row" style="margin-bottom:8px">
+        <select id="s-device"><option value="">كل الأجهزة</option></select>
+        <select id="s-hours"><option value="1">آخر ساعة</option><option value="24" selected>آخر 24 ساعة</option>
+          <option value="168">آخر أسبوع</option></select>
+        <label class="row" style="gap:4px"><input type="checkbox" id="s-risky"> بس اللي بيها خطورة</label>
+        <button id="s-refresh">تحديث</button>
+        <span style="flex:1"></span>
+        <input id="s-check" placeholder="افحص موقع: example.com" size="24" dir="ltr">
+        <button id="s-check-btn">افحص</button>
+      </div>
+      <p id="s-check-out"></p>
+      <div class="cards" id="s-devices"></div>
+      <table><thead><tr><th>آخر مرة</th><th>الجهاز</th><th>الموقع</th><th>الخطورة</th><th>مرات</th><th>السبب</th></tr></thead>
+        <tbody id="sites"></tbody></table>
     </section>
     <section id="tab-labels" class="hidden">
       <p class="muted">أي تصنيف يدخل التدريب يحتاج موافقة شخص ثاني (أربع عيون). الفحص الآلي يرفض العينات اللي تشبه هجوم معروف.</p>

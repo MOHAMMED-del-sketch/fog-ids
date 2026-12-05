@@ -10,12 +10,15 @@
 تدوير الملف (log rotation): لما Zeek يبدل الملف كل ساعة، الجامع يحس (الحجم صغر او الملف تبدل) ويبدي من أوله.
 لو الـ API واكف: يعيد المحاولة بانتظار يتضاعف (لحد دقيقة) وما يضيّع الدفعة.
 المفتاح: --key او FOG_COLLECTOR_KEY (مستخدم بصلاحية analyst مخصص للجامع).
+أسماء المواقع: يتابع هم dns.log و ssl.log و http.log بنفس المجلد ويرسلها لـ /sites/batch (تبويب "المواقع" باللوحة).
+--no-sites يطفي هذا.
 """
 import argparse
 import json
 import os
 import ssl
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -46,22 +49,89 @@ def to_connection(record):
 
 
 class Parser:
-    def __init__(self):
+    def __init__(self, convert=to_connection):
         self.fields = None
+        self.convert = convert
 
     def line(self, raw):
         raw = raw.rstrip("\n")
         if not raw:
             return None
         if raw.startswith("{"):
-            return to_connection(json.loads(raw))
+            return self.convert(json.loads(raw))
         if raw.startswith("#fields"):
             self.fields = raw.split("\t")[1:]
             return None
         if raw.startswith("#") or not self.fields:
             return None
         values = raw.split("\t")
-        return to_connection(dict(zip(self.fields, values))) if len(values) >= len(self.fields) else None
+        return self.convert(dict(zip(self.fields, values))) if len(values) >= len(self.fields) else None
+
+
+# ========== أسماء المواقع (dns.log، ssl.log، http.log بنفس مجلد conn.log) -> /sites/batch ==========
+SITE_LOGS = {"dns.log": ("query", "dns"), "ssl.log": ("server_name", "tls"), "http.log": ("host", "http")}
+SITE_REPEAT_SECONDS = 300  # نفس الجهاز ونفس الموقع خلال 5 دقايق = زيارة وحدة (الموبايل يسأل DNS كل شوية)
+
+
+def site_converter(field, source):
+    def convert(record):
+        name, ip = record.get(field), record.get("id.orig_h")
+        if name in (None, "", "-") or ip in (None, "", "-"):
+            return None
+        if source == "dns" and record.get("qtype_name") == "PTR":
+            return None
+        try:
+            ts = float(record.get("ts"))
+        except (TypeError, ValueError):
+            ts = time.time()
+        return {"ts": ts, "src_ip": str(ip)[:64], "domain": str(name).split(":")[0][:253], "source": source}
+    return convert
+
+
+def run_sites(folder, sender, once=False, flush_seconds=10.0, batch_size=500):
+    """يتابع سجلات المواقع سوا، ويرسل كل 10 ثواني (حد الطلبات بالدقيقة مشترك ويا دفعات conn.log)."""
+    readers = [(follow(os.path.join(folder, name), once), Parser(site_converter(*spec)))
+               for name, spec in SITE_LOGS.items()]
+    seen, batch, last, totals = {}, [], time.time(), {"sent": 0, "alerts": 0}
+
+    def flush():
+        nonlocal batch, last
+        if batch:
+            result = sender.send(batch)
+            totals["sent"] += len(batch)
+            totals["alerts"] += result.get("alerts", 0)
+            for r in result.get("results", []):
+                print(f"[HIGH] malicious site incident={r.get('incident_id')}", flush=True)
+        batch, last = [], time.time()
+
+    while readers:
+        for reader in list(readers):
+            lines, parser = reader
+            while True:
+                try:
+                    line = next(lines)
+                except StopIteration:
+                    readers.remove(reader)
+                    break
+                if line is None:
+                    break  # خلص الجديد بهذا الملف، نروح للي بعده
+                visit = parser.line(line)
+                if not visit:
+                    continue
+                key = (visit["src_ip"], visit["domain"].lower())
+                if visit["ts"] - seen.get(key, float("-inf")) < SITE_REPEAT_SECONDS:
+                    continue
+                seen[key] = visit["ts"]
+                batch.append(visit)
+                if len(batch) >= batch_size:
+                    flush()
+        if len(seen) > 100_000:  # ذاكرة محدودة
+            cutoff = max(seen.values()) - SITE_REPEAT_SECONDS
+            seen = {k: t for k, t in seen.items() if t >= cutoff}
+        if batch and (once or time.time() - last >= flush_seconds):
+            flush()
+    flush()
+    return totals
 
 
 class Sender:
@@ -104,6 +174,7 @@ def follow(path, once=False, poll=1.0):
         except FileNotFoundError:
             if once:
                 return
+            yield None  # الملف بعده ما انخلق (مثلاً http.log بساعة ماكو بيها HTTP): اللي يتابع ملفات ثانية ما يتعلق
             time.sleep(poll)
             continue
         current = (stat.st_ino, stat.st_dev) if stat.st_ino else None
@@ -153,11 +224,25 @@ def main(argv=None):
     ap.add_argument("--batch", type=int, default=500)
     ap.add_argument("--once", action="store_true")
     ap.add_argument("--cacert", help="trust this certificate (e.g. certs/cert.pem from manage.py make-cert)")
+    ap.add_argument("--no-sites", action="store_true",
+                    help="do not send site names from dns.log / ssl.log / http.log (next to conn.log)")
     args = ap.parse_args(argv)
     if not args.key:
         sys.exit("give an analyst API key with --key or FOG_COLLECTOR_KEY")
+    folder = os.path.dirname(os.path.abspath(args.conn_log))
+    site_sender = Sender(args.url, args.key, args.cacert, path="/sites/batch", field="visits")
+    if not args.no_sites and not args.once:
+        def sites_forever():
+            try:
+                run_sites(folder, site_sender)
+            except SystemExit as error:  # الـ API رفض (مفتاح، نسخة قديمة): نكمل conn.log ونقول ليش
+                print(f"site names stopped: {error}", flush=True)
+        threading.Thread(target=sites_forever, daemon=True, name="sites").start()
     totals = run(args.conn_log, Sender(args.url, args.key, args.cacert), args.batch, once=args.once)
     print(f"done: {totals['sent']} connections sent, {totals['alerts']} alerts", flush=True)
+    if not args.no_sites and args.once:
+        sites = run_sites(folder, site_sender, once=True)
+        print(f"done: {sites['sent']} site visits sent, {sites['alerts']} malicious", flush=True)
 
 
 if __name__ == "__main__":

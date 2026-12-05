@@ -57,6 +57,8 @@ services:
     ports: ["80:80", "443:443"]
     environment:
       FOG_DOMAIN: ${FOG_DOMAIN:-localhost}
+      FOG_DEFAULT_SNI: ${FOG_DEFAULT_SNI:-localhost}   # لما تفتح بعنوان IP: نفس العنوان (شوف Caddyfile)
+      FOG_TLS: ${FOG_TLS:-auto}                        # internal ويا عناوين IP
     volumes: ["./Caddyfile:/etc/caddy/Caddyfile:ro", "caddy-data:/data"]
     depends_on:
       api: {condition: service_healthy}

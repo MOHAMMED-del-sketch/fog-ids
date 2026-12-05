@@ -1,0 +1,141 @@
+# -*- coding: utf-8 -*-
+"""المواقع اللي تفتحها الأجهزة: فحص الخطورة بالاسم، التخزين والتجميع، الإنذار للقوائم الخبيثة، وجامع Zeek."""
+import time
+
+import pytest
+from fastapi.testclient import TestClient
+
+import api
+import site_risk
+import zeek_collector
+from threat_intel import ThreatIntel
+
+client = TestClient(api.app)
+
+
+@pytest.fixture
+def intel(tmp_path, monkeypatch):
+    (tmp_path / "bad.txt").write_text("# test list\nevil-malware.com\n", encoding="utf-8")
+    ti = ThreatIntel(str(tmp_path))
+    monkeypatch.setattr(api, "INTEL", ti)
+    return ti
+
+
+@pytest.mark.parametrize("name", ["10.42.0.1", "192.168.1.1.in-addr.arpa", "printer.local", "router", "-", "",
+                                  "_dns.resolver.arpa", "localhost"])
+def test_normalize_drops_non_sites(name):
+    assert site_risk.normalize(name) is None
+
+
+def test_normalize_cleans_names():
+    assert site_risk.normalize("WWW.Example.COM.") == "www.example.com"
+
+
+@pytest.mark.parametrize("name", ["www.google.com", "r3---sn-4g5edn6k.googlevideo.com", "e3528.dscg.akamaiedge.net",
+                                  "login.microsoftonline.com", "api.weather.com", "www.paypal.com",
+                                  "accounts.google.com", "www.bbc.co.uk", "pineapple-recipes.com",
+                                  "googleadservices.com"])
+def test_normal_sites_have_no_risk(name):
+    assert site_risk.assess(name)["risk"] == "none", site_risk.assess(name)
+
+
+def test_phishing_looking_names_are_flagged():
+    r = site_risk.assess("paypal.com.secure-login.xyz")
+    assert r["risk"] == "medium" and 50 <= r["score"] < 100
+    assert any("paypal" in reason for reason in r["reasons"])
+    assert site_risk.assess("paypal-verify.com")["risk"] in ("low", "medium")
+    assert site_risk.assess("xn--pple-43d.com")["risk"] == "low"  # punycode لوحده انتباه مو مشبوه
+    assert site_risk.assess("kq3zx8vbnwplmt.top")["risk"] == "medium"  # اسم عشوائي + امتداد رخيص
+
+
+def test_threat_list_is_high_including_subdomains(intel):
+    r = site_risk.assess("cdn.evil-malware.com", intel)
+    assert r == {"risk": "high", "score": 100, "reasons": [r["reasons"][0]]} and "evil-malware.com" in r["reasons"][0]
+
+
+def test_batch_stores_groups_and_alerts(fresh_store, intel):
+    now = time.time()
+    visits = [
+        {"ts": now - 60, "src_ip": "10.42.0.229", "domain": "www.wikipedia.org", "source": "dns"},
+        {"ts": now - 30, "src_ip": "10.42.0.229", "domain": "www.wikipedia.org", "source": "tls"},
+        {"ts": now - 20, "src_ip": "10.42.0.229", "domain": "cdn.evil-malware.com", "source": "tls"},
+        {"ts": now - 10, "src_ip": "10.42.0.50", "domain": "paypal.com.secure-login.xyz", "source": "dns"},
+        {"ts": now, "src_ip": "10.42.0.50", "domain": "10.42.0.1", "source": "dns"},  # مو اسم موقع: ينترك
+    ]
+    r = client.post("/sites/batch", json={"visits": visits}).json()
+    assert r["stored"] == 4 and r["alerts"] == 1
+
+    incident = fresh_store.list_incidents()[0]
+    assert incident["entity"] == "10.42.0.229" and incident["kind"] == "malicious_site" and incident["severity"] == "high"
+
+    data = client.get("/sites").json()
+    by_name = {s["domain"]: s for s in data["sites"]}
+    assert by_name["www.wikipedia.org"]["visits"] == 2 and by_name["www.wikipedia.org"]["risk"] == "none"
+    assert by_name["cdn.evil-malware.com"]["risk"] == "high"
+    assert by_name["paypal.com.secure-login.xyz"]["risk"] == "medium"
+    devices = {d["src_ip"]: d for d in data["devices"]}
+    assert devices["10.42.0.229"]["sites"] == 2 and devices["10.42.0.229"]["risky"] == 1
+
+    risky = client.get("/sites", params={"risky": "true", "src_ip": "10.42.0.229"}).json()["sites"]
+    assert [s["domain"] for s in risky] == ["cdn.evil-malware.com"]
+
+
+def test_risk_is_recomputed_when_lists_update(fresh_store, tmp_path, monkeypatch):
+    """زيارة قديمة لموقع ما كان بالقائمة، وبعدين انضاف: اللوحة تبينه خطير."""
+    monkeypatch.setattr(api, "INTEL", ThreatIntel(str(tmp_path)))
+    client.post("/sites/batch", json={"visits": [{"src_ip": "10.42.0.7", "domain": "late-listed.net"}]})
+    assert client.get("/sites").json()["sites"][0]["risk"] == "none"
+    (tmp_path / "new.txt").write_text("late-listed.net\n", encoding="utf-8")
+    assert client.get("/sites").json()["sites"][0]["risk"] == "high"
+
+
+def test_old_visits_are_purged(fresh_store):
+    fresh_store.add_site_visits([{"ts": time.time() - 200 * 86400, "src_ip": "10.0.0.1", "domain": "old.com",
+                                  "source": "dns", "score": 0}])
+    assert fresh_store.purge(retention_days=90)["site_visits_deleted"] == 1
+
+
+def test_manual_check():
+    assert client.get("/sites/check", params={"domain": "https://paypal.com.secure-login.xyz/a"}).json()[
+        "risk"] == "medium"
+    assert client.get("/sites/check", params={"domain": "10.0.0.1"}).status_code == 400
+
+
+def test_bad_batches_are_rejected():
+    assert client.post("/sites/batch", json={"visits": [{"src_ip": "1.2.3.4", "domain": "a.com",
+                                                         "source": "ftp"}]}).status_code == 422
+
+
+def test_collector_reads_site_logs_once(tmp_path):
+    header = "#separator \\x09\n#fields\tts\tuid\tid.orig_h\t{}\n"
+    (tmp_path / "dns.log").write_text(
+        "#separator \\x09\n#fields\tts\tuid\tid.orig_h\tquery\tqtype_name\n"
+        "100.0\tC1\t10.42.0.229\twww.example.com\tA\n"
+        "101.0\tC2\t10.42.0.229\twww.example.com\tAAAA\n"  # تكرار خلال 5 دقايق: ينترك
+        "102.0\tC3\t10.42.0.229\t229.0.42.10.in-addr.arpa\tPTR\n"
+        "103.0\tC4\t10.42.0.229\t-\tA\n", encoding="utf-8")
+    (tmp_path / "ssl.log").write_text(header.format("server_name") + "104.0\tC5\t10.42.0.50\tlogin.bank.com\n",
+                                      encoding="utf-8")
+    (tmp_path / "http.log").write_text('{"ts": 105.0, "id.orig_h": "10.42.0.50", "host": "neverssl.com:80"}\n'
+                                       '{"ts": 900.0, "id.orig_h": "10.42.0.229", "host": "www.example.com"}\n',
+                                       encoding="utf-8")
+
+    class FakeSender:
+        sent = []
+
+        def send(self, batch):
+            self.sent.extend(batch)
+            return {"alerts": 0}
+
+    sender = FakeSender()
+    totals = zeek_collector.run_sites(str(tmp_path), sender, once=True)
+    got = [(v["src_ip"], v["domain"], v["source"]) for v in sender.sent]
+    assert got == [("10.42.0.229", "www.example.com", "dns"), ("10.42.0.50", "login.bank.com", "tls"),
+                   ("10.42.0.50", "neverssl.com", "http"), ("10.42.0.229", "www.example.com", "http")]
+    assert totals["sent"] == 4
+
+
+def test_collector_does_not_hang_on_missing_log(tmp_path):
+    """http.log ممكن ما ينخلق بساعة كاملة: المتابعة ترجع None بدل ما تتعلق."""
+    lines = zeek_collector.follow(str(tmp_path / "http.log"), once=False, poll=0)
+    assert next(lines) is None

@@ -1,6 +1,21 @@
 # Caddy: HTTPS تلقائي. مع دومين حقيقي (FOG_DOMAIN=ids.company.com) ياخذ شهادة Let's Encrypt ويجددها لحاله.
 # بدون دومين (localhost) يسوي شهادة داخلية للتجربة.
+# الدخول بعنوان IP: المتصفح ما يرسل اسم (SNI)، و Caddy داخل Docker يشوف عنوان الحاوية مو عنوان السيرفر،
+# فما يعرف ياهي شهادة يطلع ويرد "tlsv1 alert internal error". default_sni يحدد الشهادة لهالحالة،
+# بس يشتغل بس لما الموقع بيه tls صريح، فلهذا FOG_TLS=internal ويا العناوين (Let's Encrypt ما يعطي شهادات لـ IP داخلي).
+{
+	default_sni {$FOG_DEFAULT_SNI:localhost}
+}
+
+# FOG_TLS=auto (الافتراضي): Caddy يختار (Let's Encrypt للدومين الحقيقي). FOG_TLS=internal: شهادة داخلية.
+(tls-auto) {
+}
+(tls-internal) {
+	tls internal
+}
+
 {$FOG_DOMAIN:localhost} {
+	import tls-{$FOG_TLS:auto}
 	encode gzip
 	handle_path /phishing/* {
 		reverse_proxy phishing:8001

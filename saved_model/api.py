@@ -23,6 +23,7 @@ import network_baseline
 import notifier
 import security
 import signatures
+import site_risk
 import storage
 import waf
 from management import router as management_router
@@ -373,6 +374,63 @@ def signatures_batch(data: SignatureBatch, user=Depends(require("analyst"))):
             "engine": "suricata"}, ts=alert["ts"]))
         recorded += 1
     return {"count": len(data.alerts), "recorded": recorded, "results": results}
+
+
+# ========== المواقع اللي تفتحها الأجهزة (site_risk.py) ==========
+class SiteVisit(BaseModel):
+    """اسم موقع من سجلات Zeek (dns.log query، ssl.log server_name، http.log host) يرسله zeek_collector.py."""
+    ts: float | None = None
+    src_ip: str = Field(max_length=64)
+    domain: str = Field(max_length=253)
+    source: Literal["dns", "tls", "http"] = "dns"
+
+
+class SiteBatch(BaseModel):
+    visits: list[SiteVisit] = Field(max_length=MAX_BATCH)
+
+
+def _site_row(row):
+    """درجة الخطورة تنحسب من جديد وقت العرض: لو القوائم الخبيثة تحدثت، الموقع القديم يبين خطير هسه."""
+    return {**row, **site_risk.assess(row["domain"], INTEL)}
+
+
+@app.post("/sites/batch")
+def sites_batch(data: SiteBatch, user=Depends(require("analyst"))):
+    """لجامع Zeek: كل اسم ينفحص وينحفظ. الموقع اللي بقائمة خبيثة = إنذار high بحادثة الشبكة مال الجهاز."""
+    store = storage.get_store()
+    rows, flagged = [], []
+    for v in data.visits:
+        domain = site_risk.normalize(v.domain)
+        if not domain:
+            continue  # عنوان IP، اسم محلي، استعلام عكسي
+        risk = site_risk.assess(domain, INTEL)
+        ts = v.ts or time.time()
+        rows.append({"ts": ts, "src_ip": v.src_ip, "domain": domain, "source": v.source, "score": risk["score"]})
+        METRICS.inc("fog_site_visits_total", {"risk": risk["risk"]})
+        if risk["risk"] == "high":
+            flagged.append(store.record_alert("network", "malicious_site", "high", v.src_ip, {
+                "domain": domain, "source": v.source, "reasons": risk["reasons"]}, ts=ts))
+    store.add_site_visits(rows)
+    return {"count": len(data.visits), "stored": len(rows), "alerts": len(flagged), "results": flagged}
+
+
+@app.get("/sites")
+def list_sites(hours: float = 24, src_ip: str | None = None, risky: bool = False, limit: int = 300,
+               user=Depends(require("viewer"))):
+    """المواقع اللي فتحها كل جهاز خلال آخر hours ساعة. risky=true: بس اللي بيها علامة خطورة (low وفوك)."""
+    since = time.time() - min(max(hours, 0.1), 24 * 90) * 3600
+    sites = storage.get_store().list_sites(since, src_ip=src_ip or None, min_score=20 if risky else 0,
+                                           limit=min(max(limit, 1), 2000))
+    return {"since": since, "devices": storage.get_store().site_devices(since), "sites": [_site_row(s) for s in sites]}
+
+
+@app.get("/sites/check")
+def check_site(domain: str, user=Depends(require("viewer"))):
+    """فحص يدوي لاسم موقع (بدون ما ينحفظ)."""
+    name = site_risk.normalize(domain.split("//")[-1].split("/")[0].split(":")[0])
+    if not name:
+        raise HTTPException(400, "not a public site name (give a name like example.com)")
+    return {"domain": name, **site_risk.assess(name, INTEL)}
 
 
 # ========== الأربع عيون: فحص وتطبيق "إنذار كاذب" للشبكة ==========
