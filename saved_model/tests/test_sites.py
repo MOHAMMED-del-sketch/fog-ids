@@ -34,7 +34,8 @@ def test_normalize_cleans_names():
 @pytest.mark.parametrize("name", ["www.google.com", "r3---sn-4g5edn6k.googlevideo.com", "e3528.dscg.akamaiedge.net",
                                   "login.microsoftonline.com", "api.weather.com", "www.paypal.com",
                                   "accounts.google.com", "www.bbc.co.uk", "pineapple-recipes.com",
-                                  "googleadservices.com"])
+                                  "googleadservices.com", "edge-295.defra2.icloud-content.com",
+                                  "gateway.icloud.com", "m.media-amazon.com"])
 def test_normal_sites_have_no_risk(name):
     assert site_risk.assess(name)["risk"] == "none", site_risk.assess(name)
 

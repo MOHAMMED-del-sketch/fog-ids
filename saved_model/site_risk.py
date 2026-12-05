@@ -22,6 +22,10 @@ KNOWN_INFRA = {
     "gstatic.com", "googlevideo.com", "gvt1.com", "gvt2.com", "youtube.com",
     "ytimg.com", "googleusercontent.com", "doubleclick.net", "googlesyndication.com", "app-measurement.com",
     "apple.com", "icloud.com", "mzstatic.com", "apple-dns.net", "aaplimg.com", "cdn-apple.com",
+    # دومينات حقيقية للشركات بيها شخطة واسم الشركة (قاعدة "اسم شركة على دومين ثاني" كانت تأشرها غلط)
+    "icloud-content.com", "apple-cloudkit.com", "apple-mapkit.com", "apple-livephotoskit.com",
+    "amazon-adsystem.com", "media-amazon.com", "ssl-images-amazon.com", "paypal-objects.com",
+    "tiktokcdn-us.com", "tiktokcdn-eu.com", "cdn-telegram.org", "steam-chat.com",
     "microsoft.com", "windows.com", "windowsupdate.com", "live.com", "office.com", "office.net", "msn.com",
     "bing.com", "azure.com", "azureedge.net", "msedge.net", "trafficmanager.net", "skype.com",
     "facebook.com", "fbcdn.net", "instagram.com", "cdninstagram.com", "whatsapp.net", "whatsapp.com",
