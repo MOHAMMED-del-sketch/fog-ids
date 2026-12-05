@@ -1,3 +1,4 @@
+import ipaddress
 import json
 import os
 import threading
@@ -254,6 +255,22 @@ def log_gray_zone(conn, p, attack_type, features):
         print(f"WARNING: gray-zone log not written: {error}", flush=True)
 
 
+NAME_LOOKBACK_SECONDS = 6 * 3600  # الموبايل يحفظ جواب DNS لساعات، فالاتصال ممكن يجي بعد السؤال بوقت
+
+
+def _names_for(conns, store):
+    """{(src_ip, dst_ip): {"domain", "source"}}. فشل القاعدة ما يوقف الكشف: الإنذار ينكتب بدون اسم."""
+    pairs = [(c.get("src_ip"), c.get("dst_ip")) for c in conns if c.get("dst_ip")]
+    if not pairs:
+        return {}
+    oldest = min((c.get("ts") or time.time()) for c in conns)
+    try:
+        return store.names_for(pairs, oldest - NAME_LOOKBACK_SECONDS)
+    except Exception as error:  # noqa: BLE001
+        print(f"WARNING: site name lookup failed: {error}", flush=True)
+        return {}
+
+
 # ========== كشف هجمات الشبكة ==========
 def analyze_connections(connections):
     df = pd.DataFrame(connections)
@@ -261,6 +278,12 @@ def analyze_connections(connections):
     baseline = BASELINE["model"]
     anomaly = baseline.anomaly_scores(df) if baseline is not None else [None] * len(df)
     store = storage.get_store()
+    # اسم الموقع لكل اتصال ممكن يطلع إنذار، باستعلام واحد للدفعة (من dns.log/ssl.log عبر /sites/batch)
+    suspect = [i for i, c in enumerate(connections) if c.get("dst_ip") and (
+        scores[i] >= BLOCK_THRESHOLD or (anomaly[i] is not None and anomaly[i] >= baseline.threshold))]
+    names = _names_for([connections[i] for i in suspect], store)
+    for i in suspect:  # ماكو اسم = نتذكر هالشي هم، حتى ما نسأل القاعدة مرة ثانية لنفس الاتصال
+        names.setdefault((connections[i].get("src_ip"), connections[i].get("dst_ip")), None)
     results = []
     for i, conn in enumerate(connections):
         attack_probability = float(scores[i])
@@ -277,6 +300,17 @@ def analyze_connections(connections):
         signature = SIGNATURES.match(conn.get("src_ip"), conn.get("dst_ip"), conn.get("ts"))
         anomalous = None if anomaly[i] is None else bool(anomaly[i] >= baseline.threshold)
         severity = network_baseline.fuse(ml_attack, anomalous, behavior, intel, signature)
+        confirmed = bool(behavior or intel or signature)
+        key = (conn.get("src_ip"), conn.get("dst_ip"))
+        if severity != "none" and key not in names and conn.get("dst_ip"):
+            names.update(_names_for([conn], store))  # إنذار من السلوك او القوائم بس: نجيب اسمه هسه
+            names.setdefault(key, None)
+        site = names.get(key)
+        # تخمين الموديل لوحده على خدمة Apple/Google/Microsoft نفسها = غالباً إنذار كاذب (ترافيك الموبايل العادي).
+        # بس اذا الاسم من جواب DNS: الاسم بـ TLS (SNI) البرنامج الخبيث يقدر يكتب بيه apple.com وهو رايح لمكان ثاني
+        trusted_site = bool(site and site["source"] == "dns" and site_risk.first_party(site["domain"]))
+        if severity == "medium" and not confirmed and trusted_site:
+            severity = "low"
         # فترة التعلّم: نخزن بس الاتصالات اللي ما شك بيها اي شي، حتى المهاجم الموجود من قبل ما ينحسب "طبيعي"
         if BASELINE["learning"] and tier == "allow" and not (behavior or intel or signature):
             store.add_baseline_sample(conn, "learning")
@@ -307,7 +341,12 @@ def analyze_connections(connections):
             "threat_intel": intel or None,
             "signature": signature,
             "baseline": None if anomalous is None else {"anomalous": anomalous, "score": round(float(anomaly[i]), 4)},
+            "domain": site["domain"] if site else None,
+            # confirmed = دليل مؤكد (قائمة خبيثة، توقيع، سلوك) · guess = تخمين الموديل او خط الأساس بس
+            "evidence": "confirmed" if confirmed else "guess" if severity != "none" else None,
         }
+        if severity == "low" and trusted_site and ml_attack:
+            result["note"] = f"تخمين الموديل لوحده على {site['domain']}: خدمة معروفة، فانحسب منخفض"
         if unknown[i]:
             result["unknown_values"] = unknown[i]
             result["warning"] = "بعض القيم ما شافها الموديل وقت التدريب — النتيجة ممكن تكون أقل دقة"
@@ -317,8 +356,10 @@ def analyze_connections(connections):
                 "network", prediction, severity, conn.get("src_ip") or "unknown",
                 {"dst_ip": conn.get("dst_ip"), "dst_port": conn["dst_port"],
                  "attack_probability": round(attack_probability, 4), "behavior": behavior, "threat_intel": intel,
-                 "signature": signature, "baseline": result["baseline"], "connection": conn},
-                ts=conn.get("ts")))
+                 "signature": signature, "baseline": result["baseline"], "domain": result["domain"],
+                 "domain_source": site["source"] if site else None, "evidence": result["evidence"],
+                 "connection": conn},
+                ts=conn.get("ts"), domain=result["domain"]))
         results.append(result)
     return results
 
@@ -383,6 +424,9 @@ class SiteVisit(BaseModel):
     src_ip: str = Field(max_length=64)
     domain: str = Field(max_length=253)
     source: Literal["dns", "tls", "http"] = "dns"
+    # العنوان اللي راح له الجهاز (جواب DNS او طرف اتصال TLS/HTTP): إنذارات الشبكة تعرف منه اسم الموقع
+    ips: list[str] = Field(default_factory=list, max_length=20)
+    repeat: bool = False  # نفس زيارة قبل شوية بس عنوان جديد: نحفظ العنوان بس، ما تنحسب زيارة
 
 
 class SiteBatch(BaseModel):
@@ -398,19 +442,28 @@ def _site_row(row):
 def sites_batch(data: SiteBatch, user=Depends(require("analyst"))):
     """لجامع Zeek: كل اسم ينفحص وينحفظ. الموقع اللي بقائمة خبيثة = إنذار high بحادثة الشبكة مال الجهاز."""
     store = storage.get_store()
-    rows, flagged = [], []
+    rows, names, flagged = [], [], []
     for v in data.visits:
         domain = site_risk.normalize(v.domain)
         if not domain:
             continue  # عنوان IP، اسم محلي، استعلام عكسي
-        risk = site_risk.assess(domain, INTEL)
         ts = v.ts or time.time()
+        for ip in v.ips:
+            try:
+                names.append({"ts": ts, "src_ip": v.src_ip, "ip": str(ipaddress.ip_address(ip)), "domain": domain,
+                              "source": v.source})
+            except ValueError:
+                continue
+        if v.repeat:
+            continue
+        risk = site_risk.assess(domain, INTEL)
         rows.append({"ts": ts, "src_ip": v.src_ip, "domain": domain, "source": v.source, "score": risk["score"]})
         METRICS.inc("fog_site_visits_total", {"risk": risk["risk"]})
         if risk["risk"] == "high":
             flagged.append(store.record_alert("network", "malicious_site", "high", v.src_ip, {
-                "domain": domain, "source": v.source, "reasons": risk["reasons"]}, ts=ts))
+                "domain": domain, "source": v.source, "reasons": risk["reasons"]}, ts=ts, domain=domain))
     store.add_site_visits(rows)
+    store.add_ip_names(names)
     return {"count": len(data.visits), "stored": len(rows), "alerts": len(flagged), "results": flagged}
 
 

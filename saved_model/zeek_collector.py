@@ -14,6 +14,7 @@
 --no-sites يطفي هذا.
 """
 import argparse
+import ipaddress
 import json
 import os
 import ssl
@@ -73,6 +74,18 @@ SITE_LOGS = {"dns.log": ("query", "dns"), "ssl.log": ("server_name", "tls"), "ht
 SITE_REPEAT_SECONDS = 300  # نفس الجهاز ونفس الموقع خلال 5 دقايق = زيارة وحدة (الموبايل يسأل DNS كل شوية)
 
 
+def _ip_list(value, limit=10):
+    """عناوين IP بس: answers بـ dns.log بيها هم أسماء CNAME، وبـ TSV تجي مفصولة بفارزة وبـ JSON قائمة."""
+    items = value if isinstance(value, list) else str(value or "").split(",")
+    out = []
+    for item in items:
+        try:
+            out.append(str(ipaddress.ip_address(str(item).strip())))
+        except ValueError:
+            continue
+    return out[:limit]
+
+
 def site_converter(field, source):
     def convert(record):
         name, ip = record.get(field), record.get("id.orig_h")
@@ -84,7 +97,10 @@ def site_converter(field, source):
             ts = float(record.get("ts"))
         except (TypeError, ValueError):
             ts = time.time()
-        return {"ts": ts, "src_ip": str(ip)[:64], "domain": str(name).split(":")[0][:253], "source": source}
+        # العنوان اللي راح له الجهاز: جواب DNS، او الطرف الثاني لاتصال TLS/HTTP. إنذارات الشبكة تعرف بيه اسم الموقع
+        ips = _ip_list(record.get("answers")) if source == "dns" else _ip_list(record.get("id.resp_h"), 1)
+        return {"ts": ts, "src_ip": str(ip)[:64], "domain": str(name).split(":")[0][:253], "source": source,
+                "ips": ips}
     return convert
 
 
@@ -119,15 +135,22 @@ def run_sites(folder, sender, once=False, flush_seconds=10.0, batch_size=500):
                 if not visit:
                     continue
                 key = (visit["src_ip"], visit["domain"].lower())
-                if visit["ts"] - seen.get(key, float("-inf")) < SITE_REPEAT_SECONDS:
-                    continue
-                seen[key] = visit["ts"]
-                batch.append(visit)
+                last_ts, known_ips = seen.get(key, (float("-inf"), frozenset()))
+                if visit["ts"] - last_ts < SITE_REPEAT_SECONDS:
+                    new_ips = [i for i in visit["ips"] if i not in known_ips]
+                    if not new_ips:
+                        continue
+                    # نفس الزيارة بس عنوان جديد (CDN يبدّل): نرسل العنوان بس، بدون ما تنحسب زيارة ثانية
+                    seen[key] = (last_ts, known_ips | set(new_ips))
+                    batch.append({**visit, "ips": new_ips, "repeat": True})
+                else:
+                    seen[key] = (visit["ts"], frozenset(visit["ips"]))
+                    batch.append(visit)
                 if len(batch) >= batch_size:
                     flush()
         if len(seen) > 100_000:  # ذاكرة محدودة
-            cutoff = max(seen.values()) - SITE_REPEAT_SECONDS
-            seen = {k: t for k, t in seen.items() if t >= cutoff}
+            cutoff = max(v[0] for v in seen.values()) - SITE_REPEAT_SECONDS
+            seen = {k: v for k, v in seen.items() if v[0] >= cutoff}
         if batch and (once or time.time() - last >= flush_seconds):
             flush()
     flush()

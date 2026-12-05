@@ -65,6 +65,27 @@ async function loadCards() {
   try { add((await api("/labels")).length, "بانتظار الموافقة"); } catch (e) {}
 }
 
+// أنواع إنذار الشبكة بالعربي. الموديل يعطي أقرب نوع شافه بالتدريب (بيانات مختبر)، فهو تخمين مو دليل
+const CONFIRMED = { threat_intel_match: "عنوان بقائمة خبيثة", malicious_site: "موقع بقائمة خبيثة",
+  signature_match: "توقيع Suricata", horizontal_scan: "يفحص أجهزة الشبكة", vertical_scan: "يفحص منافذ جهاز",
+  flood: "إغراق اتصالات", slow_scan: "فحص بطيء", persistent_failed_connections: "محاولات اتصال فاشلة متكررة" };
+const GUESS = { injection: "يشبه حقن ويب", xss: "يشبه XSS", dos: "يشبه إغراق DoS", ddos: "يشبه إغراق DDoS",
+  scanning: "يشبه فحص", backdoor: "يشبه باب خلفي", c2: "يشبه تحكم عن بعد", mitm: "يشبه تنصت MITM",
+  password: "يشبه تخمين كلمات سر", ransomware: "يشبه برنامج فدية", attack: "يشبه هجوم",
+  unknown_anomaly: "غريب عن ترافيك شبكتك" };
+function kindInfo(kind, source) {
+  if (source !== "network") return { text: kind, tag: null };
+  if (kind.startsWith("signature:")) return { text: kind.slice(10).trim(), tag: "confirmed" };
+  if (CONFIRMED[kind]) return { text: CONFIRMED[kind], tag: "confirmed" };
+  return { text: GUESS[kind] || kind, tag: "guess" };
+}
+function kindCell(kind, source) {
+  const k = kindInfo(kind, source), td = el("td");
+  if (k.tag) td.append(el("span", k.tag === "confirmed" ? "دليل مؤكد" : "تخمين", "sev " + (k.tag === "confirmed" ? "high" : "warn")), " ");
+  td.append(el("span", k.text));
+  return td;
+}
+
 async function loadIncidents() {
   const q = new URLSearchParams({ limit: 200 });
   if ($("f-status").value) q.set("status", $("f-status").value);
@@ -75,7 +96,13 @@ async function loadIncidents() {
   for (const i of rows) {
     const tr = el("tr", undefined, "click");
     const s = el("td"); s.append(sev(i.severity));
-    tr.append(el("td", i.id), s, el("td", i.source), el("td", i.entity), el("td", i.kind), el("td", i.alert_count),
+    // اسم الحادثة = اول إنذار بس، فنبين أكثر الأنواع والمواقع داخلها
+    const kinds = (i.kinds && i.kinds.length ? i.kinds : [{ value: i.kind, count: i.alert_count }]);
+    const kcell = el("td");
+    for (const k of kinds) { const c = kindCell(k.value, i.source); c.append(el("span", ` ×${k.count}`, "muted"));
+      const line = el("div"); line.append(...c.childNodes); kcell.append(line); }
+    if (i.domains && i.domains.length) kcell.append(el("div", "المواقع: " + i.domains.map(d => `${d.value} ×${d.count}`).join(" · "), "muted"));
+    tr.append(el("td", i.id), s, el("td", i.source), el("td", i.entity), kcell, el("td", i.alert_count),
       el("td", time(i.last_ts)), el("td", i.status));
     tr.onclick = () => showIncident(i);
     body.append(tr);
@@ -93,7 +120,7 @@ async function showIncident(inc) {
   box.append(actions);
   const alerts = await api(`/alerts?incident_id=${inc.id}&limit=50`);
   const table = el("table"); const head = el("tr");
-  ["#","الوقت","الخطورة","النوع","رأي المحلل",""].forEach(h => head.append(el("th", h)));
+  ["#","الوقت","الخطورة","النوع","الموقع","رأي المحلل",""].forEach(h => head.append(el("th", h)));
   const thead = el("thead"); thead.append(head); table.append(thead);
   const tbody = el("tbody"); table.append(tbody);
   for (const a of alerts) {
@@ -109,9 +136,11 @@ async function showIncident(inc) {
     const show = el("button", "التفاصيل"); const pre = el("pre", JSON.stringify(a.detail, null, 2), "hidden");
     show.onclick = () => pre.classList.toggle("hidden");
     row.append(show); btns.append(row);
-    tr.append(el("td", a.id), el("td", time(a.ts)), s, el("td", a.kind), el("td", a.feedback ? `${a.feedback} (${a.feedback_by})` : "—"), btns);
+    tr.append(el("td", a.id), el("td", time(a.ts)), s, kindCell(a.kind, a.source),
+      el("td", a.domain || (a.detail && a.detail.dst_ip) || "—", "domain"),
+      el("td", a.feedback ? `${a.feedback} (${a.feedback_by})` : "—"), btns);
     tbody.append(tr);
-    const tr2 = el("tr"); const td2 = el("td"); td2.colSpan = 6; td2.append(pre); tr2.append(td2); tbody.append(tr2);
+    const tr2 = el("tr"); const td2 = el("td"); td2.colSpan = 7; td2.append(pre); tr2.append(td2); tbody.append(tr2);
   }
   box.append(table);
 }

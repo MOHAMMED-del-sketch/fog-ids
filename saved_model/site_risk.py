@@ -35,6 +35,21 @@ KNOWN_INFRA = {
     "twitter.com", "twimg.com", "x.com", "netflix.com", "nflxvideo.net", "spotify.com", "scdn.co",
     "samsung.com", "samsungcloud.com", "xiaomi.com", "miui.com", "github.com", "githubusercontent.com",
 }
+# استضافة مشتركة: أي أحد (حتى المهاجم) يقدر يحط موقعه عليها، فمو دليل إن الاتصال للشركة نفسها
+SHARED_HOSTING = {
+    "amazonaws.com", "cloudfront.net", "googleusercontent.com", "githubusercontent.com", "github.com",
+    "azureedge.net", "trafficmanager.net", "akamai.net", "akamaiedge.net", "akamaihd.net", "akadns.net",
+    "edgekey.net", "edgesuite.net", "cloudflare.com", "cloudflare.net", "fastly.net",
+}
+# خدمات الشركة نفسها (Apple، Google، Microsoft، Meta...): تخمين موديل الشبكة لوحده عليها ينزل لـ low
+FIRST_PARTY = KNOWN_INFRA - SHARED_HOSTING
+
+
+def first_party(name):
+    """الموقع تابع لشركة كبيرة نفسها، مو استضافة مشتركة. name من normalize()."""
+    return bool(name) and registered_domain(name) in FIRST_PARTY
+
+
 # شركات يقلدها التصيد. 6 حروف وفوك تنفحص كجزء من الاسم (paypalsecure)، والأقصر لازم تكون كلمة كاملة
 BRANDS = ("paypal", "apple", "icloud", "microsoft", "office365", "outlook", "google", "gmail", "facebook",
           "instagram", "whatsapp", "netflix", "amazon", "binance", "coinbase", "metamask", "telegram", "tiktok",

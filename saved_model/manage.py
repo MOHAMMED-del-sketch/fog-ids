@@ -9,6 +9,8 @@
   python manage.py revoke-all                زر الطوارئ: كل المفاتيح والتوكنات تبطل
   python manage.py verify-audit              يتأكد إن سجل التدقيق ما انلعب بيه (سلسلة hash)
   python manage.py purge                     يطبق مدة الاحتفاظ (FOG_RETENTION_DAYS) الآن
+  python manage.py close-incidents [SOURCE]  يسكّر كل الحوادث المفتوحة (او network / phishing / llm بس).
+                                             الإنذارات تبقى محفوظة؛ بس العداد يبدي من الصفر
   python manage.py models                    نسخ الموديلات بالسجل
   python manage.py rollback NAME VERSION     يرجّع موديل لنسخة سابقة (يتحقق من hash الملف)
   python manage.py make-cert [HOST ...]      شهادة HTTPS ذاتية التوقيع بمجلد certs/ (للتجربة والشبكة الداخلية؛
@@ -59,7 +61,9 @@ def make_cert(hosts):
     print("run with:  set FOG_SSL_CERT=certs\\cert.pem & set FOG_SSL_KEY=certs\\key.pem & python run_server.py")
 
 
-DANGEROUS = {"create-user", "disable-user", "rotate-key", "enroll-mfa", "revoke-all", "purge", "rollback"}
+# close-incidents خطير هم: يقدر يخفي هجوم شغال، فيحتاج root بالإنتاج وينسجل وينبّه مثل البقية
+DANGEROUS = {"create-user", "disable-user", "rotate-key", "enroll-mfa", "revoke-all", "purge", "rollback",
+             "close-incidents"}
 
 
 def elevated():
@@ -117,6 +121,11 @@ def main(args):
         print(store.verify_audit())
     elif args == ["purge"]:
         print(store.purge())
+    elif args and args[0] == "close-incidents" and len(args) <= 2:
+        source = args[1] if len(args) == 2 else None
+        if source not in (None, "network", "phishing", "llm"):
+            sys.exit("SOURCE must be network, phishing or llm")
+        print(f"closed {store.close_incidents(source)} incident(s)")
     elif args == ["models"]:
         import mlops
         for name, versions in mlops.load_registry().items():

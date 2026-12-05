@@ -10,7 +10,7 @@ SQLite افتراضياً (ملف fog.db) و PostgreSQL للإنتاج بنفس 
   - سجل التدقيق سلسلة hash: كل سطر يحمل hash السطر اللي قبله، فاي تعديل او حذف بالنص ينكشف بـ verify_audit().
     وقاعدة البيانات نفسها ترفض UPDATE و DELETE على الجدول (triggers)، حتى لو أحد دخل عليها مباشرة.
   - مدة الاحتفاظ: purge() يمسح محتوى الإيميلات والرسائل بعد FOG_RETENTION_DAYS (الافتراضي 90 يوم).
-  - تجميع الإنذارات بحوادث: 500 إنذار من نفس الجهاز خلال نص ساعة = حادثة وحدة.
+  - تجميع الإنذارات بحوادث: 500 إنذار من نفس الجهاز خلال نص ساعة = حادثة وحدة، والحادثة ما تطول اكثر من 6 ساعات.
   - FOG_ALERT_LOG و FOG_AUDIT_LOG: نسخة فورية بصيغة JSON lines (ECS) لـ SIEM خارجي معزول.
 """
 import datetime
@@ -30,6 +30,9 @@ import fog_crypto
 HERE = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_URL = "sqlite:///" + os.path.join(HERE, "fog.db").replace("\\", "/")
 INCIDENT_WINDOW_SECONDS = 1800
+# جهاز يطلع إنذار كل دقيقة كان يخلي الحادثة مفتوحة للأبد (10 آلاف إنذار بحادثة وحدة). بعد 6 ساعات تنفتح حادثة جديدة
+INCIDENT_MAX_SECONDS = 6 * 3600
+IP_NAMES_DAYS = 2
 SEVERITY_RANK = {"none": 0, "low": 1, "medium": 2, "high": 3}
 ROLES = ("viewer", "analyst", "admin")
 MAX_TEXT = 5000  # نص الإيميل اللي ينحفظ مع الإنذار (للتدريب لاحقاً)، مو اكثر
@@ -93,6 +96,7 @@ alerts = Table(
     Column("incident_id", Integer, index=True),
     Column("feedback", String(20)),  # true_positive / false_positive (بعد الموافقة)
     Column("feedback_by", String(100)),
+    Column("domain", String(253)),  # اسم الموقع اللي راح له الاتصال (من DNS/TLS)، حتى الحادثة تبين وين
 )
 baseline_samples = Table(
     "baseline_samples", metadata,
@@ -119,6 +123,17 @@ site_visits = Table(
     Column("domain", String(253), nullable=False, index=True),
     Column("source", String(10), nullable=False),  # dns / tls / http
     Column("score", Integer, nullable=False, index=True),  # 0-100 وقت الزيارة
+)
+# عنوان IP -> اسم الموقع، لكل جهاز: جواب DNS (الجهاز سأل عن الاسم وهذا العنوان رجع) او عنوان اتصال TLS/HTTP.
+# إنذارات الشبكة تعرف العنوان بس، فمن هنا تعرف اسم الموقع
+ip_names = Table(
+    "ip_names", metadata,
+    Column("id", Integer, primary_key=True),
+    Column("ts", Float, nullable=False, index=True),
+    Column("src_ip", String(64), nullable=False),
+    Column("ip", String(64), nullable=False, index=True),
+    Column("domain", String(253), nullable=False),
+    Column("source", String(10), nullable=False),  # dns = جواب DNS · tls/http = الاسم اللي كتبه الجهاز نفسه (ينزوّر)
 )
 # مبدأ الأربع عيون: اي تصنيف بشري يدخل التدريب يحتاج شخص ثاني يوافق عليه
 pending_labels = Table(
@@ -209,7 +224,7 @@ class Store:
         """قاعدة قديمة (قبل هذي النسخة): نضيف الأعمدة الجديدة، ونفعّل منع التعديل على سجل التدقيق."""
         insp = inspect(self.engine)
         with self.engine.begin() as c:
-            for table in (users, audit_log, pending_labels):
+            for table in (users, audit_log, pending_labels, alerts):
                 have = {col["name"] for col in insp.get_columns(table.name)}
                 for col in table.columns:
                     if col.name not in have:
@@ -383,7 +398,7 @@ class Store:
         return [dict(r._mapping) for r in rows]
 
     # ---------- الإنذارات والحوادث ----------
-    def record_alert(self, source, kind, severity, entity, detail, ts=None):
+    def record_alert(self, source, kind, severity, entity, detail, ts=None, domain=None):
         ts = ts or time.time()
         entity = str(entity or "unknown")[:200]
         with self._lock, self.engine.begin() as c:
@@ -392,7 +407,8 @@ class Store:
                 c.execute(text("SELECT pg_advisory_xact_lock(hashtext(:k))"), {"k": f"incident:{source}:{entity}"})
             inc = c.execute(select(incidents).where(
                 incidents.c.source == source, incidents.c.entity == entity, incidents.c.status != "closed",
-                incidents.c.last_ts >= ts - INCIDENT_WINDOW_SECONDS).order_by(desc(incidents.c.last_ts))).first()
+                incidents.c.last_ts >= ts - INCIDENT_WINDOW_SECONDS,
+                incidents.c.first_ts >= ts - INCIDENT_MAX_SECONDS).order_by(desc(incidents.c.last_ts))).first()
             if inc:
                 incident_id = inc.id
                 worst = max(inc.severity, severity, key=SEVERITY_RANK.get)
@@ -405,6 +421,7 @@ class Store:
             alert_id = c.execute(insert(alerts).values(
                 ts=ts, source=source, kind=kind, severity=severity, entity=entity,
                 detail=fog_crypto.encrypt(json.dumps(detail, ensure_ascii=False, default=str)), incident_id=incident_id,
+                domain=str(domain)[:253] if domain else None,
             )).inserted_primary_key[0]
         if self.alert_log:
             self._write_ecs(alert_id, incident_id, ts, source, kind, severity, entity, detail)
@@ -467,6 +484,30 @@ class Store:
                                                   if r >= SEVERITY_RANK[min_severity]]))
         with self.engine.connect() as c:
             return [dict(r._mapping) for r in c.execute(q).all()]
+
+    def incident_breakdown(self, incident_ids, top=3):
+        """لكل حادثة: أكثر أنواع الإنذار وأكثر المواقع تكراراً. اسم الحادثة (kind) هو اول إنذار بس، فهذا يبين الصورة كلها."""
+        out = {i: {"kinds": [], "domains": []} for i in incident_ids}
+        if not incident_ids:
+            return out
+        n = func.count().label("n")
+        with self.engine.connect() as c:
+            for column, key in ((alerts.c.kind, "kinds"), (alerts.c.domain, "domains")):
+                rows = c.execute(select(alerts.c.incident_id, column.label("value"), n)
+                                 .where(alerts.c.incident_id.in_(incident_ids), column.is_not(None))
+                                 .group_by(alerts.c.incident_id, column).order_by(desc(n))).all()
+                for r in rows:
+                    if len(out[r.incident_id][key]) < top:
+                        out[r.incident_id][key].append({"value": r.value, "count": r.n})
+        return out
+
+    def close_incidents(self, source=None):
+        """يسكّر كل الحوادث المفتوحة (او مصدر واحد). للبداية من الصفر بعد ما يتصلّح سبب الإنذارات الكاذبة."""
+        q = update(incidents).where(incidents.c.status != "closed")
+        if source:
+            q = q.where(incidents.c.source == source)
+        with self.engine.begin() as c:
+            return c.execute(q.values(status="closed")).rowcount
 
     def set_incident_status(self, incident_id, status):
         with self.engine.begin() as c:
@@ -565,6 +606,33 @@ class Store:
         with self.engine.connect() as c:
             return [dict(r._mapping) for r in c.execute(q).all()]
 
+    def add_ip_names(self, rows):
+        """rows: [{ts, src_ip, ip, domain, source}]"""
+        if rows:
+            with self.engine.begin() as c:
+                c.execute(insert(ip_names), [
+                    {"ts": r["ts"], "src_ip": str(r["src_ip"])[:64], "ip": str(r["ip"])[:64],
+                     "domain": str(r["domain"])[:253], "source": str(r["source"])[:10]} for r in rows])
+
+    def names_for(self, pairs, since):
+        """pairs: [(src_ip, dst_ip)] -> {(src_ip, dst_ip): {"domain", "source"}}. الأحدث يغلب.
+        نفس الجهاز اول (هو اللي سأل عن الاسم)، وإذا ماكو ناخذ اي جهاز ثاني فتح نفس العنوان. جواب DNS يغلب
+        الاسم اللي كتبه الجهاز بـ TLS، لأن الثاني البرنامج الخبيث يقدر يزوّره."""
+        dsts = sorted({d for _, d in pairs if d})
+        if not dsts:
+            return {}
+        with self.engine.connect() as c:
+            rows = c.execute(select(ip_names.c.src_ip, ip_names.c.ip, ip_names.c.domain, ip_names.c.source)
+                             .where(ip_names.c.ip.in_(dsts), ip_names.c.ts >= since)
+                             .order_by(ip_names.c.ts)).all()
+        rank = lambda source: 1 if source == "dns" else 0  # noqa: E731
+        mine, anyone = {}, {}
+        for r in rows:
+            for table, key in ((mine, (r.src_ip, r.ip)), (anyone, r.ip)):
+                if key not in table or rank(r.source) >= rank(table[key]["source"]):
+                    table[key] = {"domain": r.domain, "source": r.source}
+        return {(s, d): mine.get((s, d)) or anyone[d] for s, d in pairs if (s, d) in mine or d in anyone}
+
     def site_devices(self, since, risky_score=20):
         """كل جهاز: كم موقع فتح، وكم واحد منها بيه علامة خطورة."""
         risky = func.count(func.distinct(case((site_visits.c.score >= risky_score, site_visits.c.domain))))
@@ -610,8 +678,11 @@ class Store:
             labels = c.execute(delete(pending_labels).where(pending_labels.c.ts < cutoff,
                                                             pending_labels.c.status != "pending")).rowcount
             sites = c.execute(delete(site_visits).where(site_visits.c.ts < cutoff)).rowcount  # سجل تصفح = بيانات شخصية
+            c.execute(update(alerts).where(alerts.c.ts < cutoff, alerts.c.domain.is_not(None)).values(domain=None))
+            # ربط العناوين بالأسماء ينفع لساعات بس (الإنذار ينكتب بعد الاتصال بثواني): يومين وينمسح
+            names = c.execute(delete(ip_names).where(ip_names.c.ts < (now or time.time()) - IP_NAMES_DAYS * 86400)).rowcount
         return {"alerts_redacted": redacted, "reports_deleted": reports, "labels_deleted": labels,
-                "site_visits_deleted": sites}
+                "site_visits_deleted": sites, "ip_names_deleted": names}
 
 
 _store = None

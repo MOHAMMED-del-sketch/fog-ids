@@ -30,6 +30,32 @@ def test_alerts_group_into_incidents(fresh_store):
     assert len({a[0]["incident_id"], other["incident_id"], later["incident_id"]}) == 3
 
 
+def test_incident_does_not_grow_forever(fresh_store):
+    """إنذار كل دقيقة كان يخلي الحادثة مفتوحة للأبد. بعد 6 ساعات تنفتح وحدة جديدة."""
+    t = 2_000_000.0
+    first = fresh_store.record_alert("network", "xss", "medium", "10.42.0.229", {}, ts=t,
+                                     domain="b.example.com")["incident_id"]
+    ids = {fresh_store.record_alert("network", "injection", "medium", "10.42.0.229", {}, ts=t + m * 60,
+                                    domain="a.example.com" if m % 20 else None)["incident_id"]
+           for m in range(10, 7 * 60, 10)}
+    assert len(ids | {first}) == 2
+    b = fresh_store.incident_breakdown([first])[first]
+    assert b["kinds"][0]["value"] == "injection" and {"value": "xss", "count": 1} in b["kinds"]
+    assert {d["value"] for d in b["domains"]} == {"a.example.com", "b.example.com"}
+
+
+def test_close_incidents_command(fresh_store, monkeypatch, capsys):
+    import manage
+    monkeypatch.setattr(manage, "guard", lambda command: None)  # بدون إشعار
+    fresh_store.record_alert("network", "injection", "medium", "10.0.0.1", {})
+    fresh_store.record_alert("llm", "jailbreak", "high", "ali", {})
+    manage.main(["close-incidents", "network"])
+    assert "closed 1" in capsys.readouterr().out
+    assert [i["source"] for i in fresh_store.list_incidents(status="open")] == ["llm"]
+    with pytest.raises(SystemExit):
+        manage.main(["close-incidents", "bogus"])
+
+
 def test_closed_incident_is_not_reused(fresh_store):
     first = fresh_store.record_alert("llm", "jailbreak", "high", "ali", {}, ts=100.0)
     fresh_store.set_incident_status(first["incident_id"], "closed")

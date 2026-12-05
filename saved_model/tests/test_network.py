@@ -218,6 +218,28 @@ def test_monitor_mode_never_blocks(fixed_score, monkeypatch, fresh_store):
     assert any(i["entity"] == "10.4.0.1" for i in fresh_store.list_incidents())  # الكشف والتسجيل نفسه
 
 
+def test_alert_shows_site_name_and_known_services_are_calmed(fixed_score, fresh_store):
+    """تخمين الموديل لوحده على خدمة Apple (الاسم من جواب DNS) ينزل low وما ينسجل. على موقع ثاني يبقى إنذار
+    وياه اسم الموقع. واسم Apple من TLS بس (ينزوّر) ما يهدّي الإنذار."""
+    fixed_score(0.95)
+    now = time.time()
+    fresh_store.add_ip_names([
+        {"ts": now - 60, "src_ip": "10.42.0.229", "ip": "17.1.1.1", "domain": "gateway.icloud.com", "source": "dns"},
+        {"ts": now - 60, "src_ip": "10.42.0.229", "ip": "203.0.113.5", "domain": "shop.example.net", "source": "dns"},
+        {"ts": now - 60, "src_ip": "10.42.0.229", "ip": "198.51.100.7", "domain": "www.apple.com", "source": "tls"},
+    ])
+    conn = dict(DNS_CONNECTION, src_ip="10.42.0.229", ts=now)
+    apple = client.post("/predict", json={**conn, "dst_ip": "17.1.1.1"}).json()
+    assert apple["severity"] == "low" and apple["domain"] == "gateway.icloud.com" and "alert_id" not in apple
+    other = client.post("/predict", json={**conn, "dst_ip": "203.0.113.5"}).json()
+    assert other["severity"] == "medium" and other["evidence"] == "guess" and other["alert_id"]
+    assert fresh_store.get_alert(other["alert_id"])["domain"] == "shop.example.net"
+    spoofed = client.post("/predict", json={**conn, "dst_ip": "198.51.100.7"}).json()
+    assert spoofed["severity"] == "medium" and spoofed["domain"] == "www.apple.com"
+    inc = client.get("/incidents").json()[0]
+    assert inc["domains"][0]["value"] in ("shop.example.net", "www.apple.com") and inc["kinds"][0]["count"] == 2
+
+
 def test_infinite_values_do_not_crash():
     r = client.post("/predict", content=json.dumps({**DNS_CONNECTION, "duration": float("inf")}),
                     headers={"Content-Type": "application/json"})

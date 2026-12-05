@@ -136,6 +136,52 @@ def test_collector_reads_site_logs_once(tmp_path):
     assert totals["sent"] == 4
 
 
+def test_batch_stores_site_addresses(fresh_store):
+    now = time.time()
+    client.post("/sites/batch", json={"visits": [
+        {"ts": now, "src_ip": "10.42.0.229", "domain": "www.bbc.com", "source": "dns", "ips": ["151.101.0.81", "bad"]},
+        {"ts": now + 1, "src_ip": "10.42.0.229", "domain": "www.bbc.com", "source": "tls", "ips": ["151.101.64.81"],
+         "repeat": True},
+    ]})
+    assert client.get("/sites").json()["sites"][0]["visits"] == 1  # repeat ما تنحسب زيارة
+    names = fresh_store.names_for([("10.42.0.229", "151.101.0.81"), ("10.42.0.50", "151.101.64.81"),
+                                   ("10.42.0.229", "9.9.9.9")], now - 60)
+    assert names == {("10.42.0.229", "151.101.0.81"): {"domain": "www.bbc.com", "source": "dns"},
+                     ("10.42.0.50", "151.101.64.81"): {"domain": "www.bbc.com", "source": "tls"}}
+
+
+def test_dns_answer_beats_tls_name(fresh_store):
+    """برنامج خبيث يكتب بـ TLS اسم apple.com وهو رايح لعنوان ثاني: جواب DNS للعنوان يغلب."""
+    fresh_store.add_ip_names([
+        {"ts": 100.0, "src_ip": "10.0.0.2", "ip": "203.0.113.9", "domain": "evil.example", "source": "dns"},
+        {"ts": 200.0, "src_ip": "10.0.0.2", "ip": "203.0.113.9", "domain": "www.apple.com", "source": "tls"},
+    ])
+    assert fresh_store.names_for([("10.0.0.2", "203.0.113.9")], 0)[("10.0.0.2", "203.0.113.9")]["domain"] == "evil.example"
+
+
+def test_collector_sends_addresses(tmp_path):
+    (tmp_path / "dns.log").write_text(
+        "#separator \\x09\n#fields\tts\tuid\tid.orig_h\tquery\tqtype_name\tanswers\n"
+        "100.0\tC1\t10.42.0.229\twww.bbc.com\tA\tbbc.map.fastly.net,151.101.0.81,151.101.64.81\n"
+        "110.0\tC2\t10.42.0.229\twww.bbc.com\tA\t151.101.0.81\n"  # نفس العنوان خلال 5 دقايق: ينترك
+        "120.0\tC3\t10.42.0.229\twww.bbc.com\tA\t151.101.128.81\n", encoding="utf-8")  # عنوان جديد: ينرسل بس
+    (tmp_path / "ssl.log").write_text('{"ts": 130.0, "id.orig_h": "10.42.0.50", "id.resp_h": "17.1.1.1", '
+                                      '"server_name": "gateway.icloud.com"}\n', encoding="utf-8")
+
+    class FakeSender:
+        sent = []
+
+        def send(self, batch):
+            self.sent.extend(batch)
+            return {"alerts": 0}
+
+    sender = FakeSender()
+    zeek_collector.run_sites(str(tmp_path), sender, once=True)
+    got = [(v["domain"], v["ips"], v.get("repeat", False)) for v in sender.sent]
+    assert got == [("www.bbc.com", ["151.101.0.81", "151.101.64.81"], False),
+                   ("www.bbc.com", ["151.101.128.81"], True), ("gateway.icloud.com", ["17.1.1.1"], False)]
+
+
 def test_collector_does_not_hang_on_missing_log(tmp_path):
     """http.log ممكن ما ينخلق بساعة كاملة: المتابعة ترجع None بدل ما تتعلق."""
     lines = zeek_collector.follow(str(tmp_path / "http.log"), once=False, poll=0)

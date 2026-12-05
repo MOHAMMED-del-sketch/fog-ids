@@ -182,7 +182,10 @@ def list_alerts(limit: int = 100, source: str | None = None, min_severity: str |
 @router.get("/incidents")
 def list_incidents(limit: int = 100, status: str | None = None, source: str | None = None,
                    user=Depends(require("viewer"))):
-    return storage.get_store().list_incidents(min(limit, 1000), status, source)
+    store = storage.get_store()
+    rows = store.list_incidents(min(limit, 1000), status, source)
+    breakdown = store.incident_breakdown([r["id"] for r in rows])
+    return [{**r, **breakdown[r["id"]]} for r in rows]
 
 
 @router.post("/incidents/{incident_id}/status")
