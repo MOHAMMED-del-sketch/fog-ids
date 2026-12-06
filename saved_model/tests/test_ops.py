@@ -111,6 +111,22 @@ def test_collector_reads_file_and_handles_rotation(tmp_path):
     assert len([x for x in lines if x]) == len(TSV.splitlines())
 
 
+def test_collector_exits_when_log_folder_is_replaced(tmp_path):
+    """بعد إعادة تشغيل الجهاز zeekctl يبدّل مجلد السجلات، والجامع بـ Docker كان يبقى يقرا القديم المحذوف."""
+    folder = tmp_path / "zeek"
+    folder.mkdir()
+    assert not zeek_collector.folder_gone(str(folder))
+    folder.rmdir()
+    assert zeek_collector.folder_gone(str(folder))
+
+    def stop(code):
+        raise SystemExit(code)
+
+    with pytest.raises(SystemExit) as exc:
+        zeek_collector.watch_folder(str(folder), interval=0, stop=stop)
+    assert exc.value.code == 1
+
+
 def test_collector_sends_to_api(fresh_store, tmp_path):
     from fastapi.testclient import TestClient
     import api

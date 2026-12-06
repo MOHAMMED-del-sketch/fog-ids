@@ -12,6 +12,9 @@
 المفتاح: --key او FOG_COLLECTOR_KEY (مستخدم بصلاحية analyst مخصص للجامع).
 أسماء المواقع: يتابع هم dns.log و ssl.log و http.log بنفس المجلد ويرسلها لـ /sites/batch (تبويب "المواقع" باللوحة).
 --no-sites يطفي هذا.
+مجلد السجلات انحذف وانخلق من جديد (zeekctl يسويها لما يرجع يشتغل بعد إعادة تشغيل الجهاز): داخل Docker الجامع
+يبقى يشوف المجلد القديم المحذوف وما يوصله ولا سطر. فيطلع برسالة، وDocker يعيد تشغيله (restart: unless-stopped)
+ويربطه بالمجلد الجديد.
 """
 import argparse
 import ipaddress
@@ -240,6 +243,26 @@ def run(path, sender, batch_size=500, flush_seconds=2.0, once=False):
     return totals
 
 
+def folder_gone(folder):
+    """المجلد انحذف. داخل Docker المسار يبقى يأشر على المجلد القديم المحذوف، وهذا يبين بـ st_nlink = 0."""
+    try:
+        return os.stat(folder).st_nlink == 0
+    except FileNotFoundError:
+        return True
+
+
+def watch_folder(folder, interval=10.0, stop=os._exit):
+    """كل 10 ثواني: لو مجلد السجلات انحذف، نطلع حتى Docker يعيد التشغيل ويربطنا بالمجلد الجديد.
+    os._exit لأن sys.exit من thread ما يطلّع البرنامج."""
+    while True:
+        time.sleep(interval)
+        if folder_gone(folder):
+            print(f"log folder {folder} was replaced (Zeek restarted): exiting so Docker restarts the collector "
+                  "on the new folder", flush=True)
+            stop(1)
+            return
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("conn_log")
@@ -254,6 +277,8 @@ def main(argv=None):
     if not args.key:
         sys.exit("give an analyst API key with --key or FOG_COLLECTOR_KEY")
     folder = os.path.dirname(os.path.abspath(args.conn_log))
+    if not args.once and os.path.isdir(folder):
+        threading.Thread(target=watch_folder, args=(folder,), daemon=True, name="folder-watch").start()
     site_sender = Sender(args.url, args.key, args.cacert, path="/sites/batch", field="visits")
     if not args.no_sites and not args.once:
         def sites_forever():
