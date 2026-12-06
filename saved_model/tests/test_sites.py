@@ -192,3 +192,48 @@ def test_collector_does_not_hang_on_missing_log(tmp_path):
     """http.log ممكن ما ينخلق بساعة كاملة: المتابعة ترجع None بدل ما تتعلق."""
     lines = zeek_collector.follow(str(tmp_path / "http.log"), once=False, poll=0)
     assert next(lines) is None
+
+
+def test_collector_reads_quic_names(tmp_path, fresh_store):
+    """إنستغرام وجوجل يفتحون اتصالات QUIC (HTTP/3)، واسم الموقع بيها بـ quic.log مثل ssl.log."""
+    (tmp_path / "quic.log").write_text('{"ts": ' + str(time.time()) + ', "id.orig_h": "10.42.0.229", "id.resp_h": "157.240.1.174", '
+                                       '"server_name": "i.instagram.com"}\n', encoding="utf-8")
+
+    class ApiSender:
+        def send(self, batch):
+            return client.post("/sites/batch", json={"visits": batch}).json()
+
+    zeek_collector.run_sites(str(tmp_path), ApiSender(), once=True)
+    row = client.get("/sites").json()["sites"]
+    assert [(s["domain"], s["app"]) for s in row] == [("i.instagram.com", "Instagram")]
+
+
+@pytest.mark.parametrize("name,site,app,background", [
+    ("edition.cnn.com", "cnn.com", None, False),
+    ("scontent-ams2-1.cdninstagram.com", "cdninstagram.com", "Instagram", False),
+    ("g.whatsapp.net", "whatsapp.net", "WhatsApp", False),
+    ("youtubei.googleapis.com", "googleapis.com", "YouTube", False),  # الأطول يغلب على googleapis (خلفية)
+    ("gsp-ssl.ls.apple.com", "apple.com", site_risk.APPLE_SYSTEM, True),
+    ("www.apple.com", "apple.com", None, False),  # فتح موقع Apple بيده: مو خلفية
+    ("securepubads.g.doubleclick.net", "doubleclick.net", site_risk.ADS, True),
+    ("www.googletagmanager.com", "googletagmanager.com", site_risk.ADS, True),  # www ما يخليه موقع فتحه بيده
+    ("www.bbc.co.uk", "bbc.co.uk", None, False),
+])
+def test_describe_names_app_and_background(name, site, app, background):
+    assert site_risk.describe(name) == {"site": site, "app": app, "background": background}
+
+
+def test_sites_grouped_by_app_and_site_with_background_hidden(fresh_store, intel):
+    """فتح cnn.com: الموبايل يتصل بأسماء cnn، إعلانات، وخدمات الآيفون. اللوحة تبين cnn.com و Instagram بس."""
+    now = time.time()
+    names = ["edition.cnn.com", "cdn.cnn.com", "media.cnn.com", "securepubads.g.doubleclick.net",
+             "gsp-ssl.ls.apple.com", "i.instagram.com", "scontent.cdninstagram.com", "tracker.evil-malware.com"]
+    client.post("/sites/batch", json={"visits": [{"ts": now - i, "src_ip": "10.42.0.229", "domain": d}
+                                                 for i, d in enumerate(names)]})
+    shown = client.get("/sites", params={"group": "true", "background": "false"}).json()["sites"]
+    by_key = {s["app"] or s["site"]: s for s in shown}
+    assert set(by_key) == {"cnn.com", "Instagram", "evil-malware.com"}
+    assert by_key["cnn.com"]["visits"] == 3 and len(by_key["cnn.com"]["names"]) == 3
+    assert by_key["evil-malware.com"]["risk"] == "high"  # مو خلفية ومو مخفي
+    every = client.get("/sites", params={"group": "true"}).json()["sites"]
+    assert {s["app"] or s["site"] for s in every} >= {site_risk.ADS, site_risk.APPLE_SYSTEM}

@@ -346,6 +346,9 @@ def install(app):
         response = await call_next(request)
         for name, value in SECURITY_HEADERS.items():
             response.headers.setdefault(name, value)
+        if request.url.path in ("/ui", "/soc") or request.url.path.startswith("/static/"):
+            # المتصفح يتأكد من النسخة كل مرة (ETag، رد صغير 304 لو ما تغيرت): بعد التحديث ما يخلط صفحة قديمة ويا سكربت جديد
+            response.headers.setdefault("Cache-Control", "no-cache")
         if request.url.scheme == "https":
             response.headers.setdefault("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
         if request.url.path not in UNAUDITED:

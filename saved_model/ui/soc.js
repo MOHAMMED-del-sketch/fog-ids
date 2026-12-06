@@ -190,9 +190,14 @@ const RISK = { high: "خطير", medium: "مشبوه", low: "انتباه", none
 const riskBadge = (r) => { const b = el("span", RISK[r] || r, "sev " + ({ high: "high", medium: "medium", low: "warn" }[r] || "none")); return b; };
 $("s-refresh").onclick = () => loadSites(); $("s-device").onchange = () => loadSites();
 $("s-hours").onchange = () => loadSites(); $("s-risky").onchange = () => loadSites();
+// المتصفح ممكن يبقى حافظ soc.html القديم (بدون المربع) ويا soc.js الجديد: ما نخلي هذا يوقف الصفحة كلها
+const bgBox = () => $("s-bg") || { checked: false };
+if ($("s-bg")) $("s-bg").onchange = () => loadSites();
+const openSites = new Set();  // المجموعات اللي المستخدم فاتح أسماءها: تبقى مفتوحة ويا التحديث التلقائي
 
 async function loadSites() {
-  const q = new URLSearchParams({ hours: $("s-hours").value, limit: 500 });
+  // سطر لكل تطبيق او موقع أصلي (cnn.com، Instagram) بدل كل اسم سيرفر، والخلفية مخفية الا إذا انطلب
+  const q = new URLSearchParams({ hours: $("s-hours").value, limit: 500, group: "true", background: bgBox().checked });
   if ($("s-device").value) q.set("src_ip", $("s-device").value);
   if ($("s-risky").checked) q.set("risky", "true");
   let data; try { data = await api("/sites?" + q); } catch (e) { return say(e.message, true); }
@@ -211,10 +216,21 @@ async function loadSites() {
   const body = $("sites"); body.replaceChildren();
   if (!data.sites.length) { const tr = el("tr"); const td = el("td", "ماكو مواقع بهذي الفترة (تأكد إن جامع Zeek شغال)", "muted"); td.colSpan = 6; tr.append(td); body.append(tr); }
   for (const s of data.sites) {
-    const tr = el("tr"); const r = el("td"); r.append(riskBadge(s.risk));
-    tr.append(el("td", time(s.last_ts)), el("td", s.src_ip), el("td", s.domain, "domain"), r, el("td", s.visits),
+    const tr = el("tr", undefined, "click"); const r = el("td"); r.append(riskBadge(s.risk));
+    const key = s.src_ip + "|" + (s.app || s.site);
+    const who = el("td", undefined, "domain");
+    who.append(el("b", s.app || s.site));
+    if (s.app && !s.background) who.append(el("span", " · " + s.site, "muted"));
+    const names = s.names || [];
+    if (names.length > 1) who.append(el("span", ` (${names.length} اسم ▾)`, "muted"));
+    tr.append(el("td", time(s.last_ts)), el("td", s.src_ip), who, r, el("td", s.visits),
       el("td", s.reasons.join(" · ") || "—", s.risk === "none" ? "muted" : ""));
-    body.append(tr);
+    // تضغط السطر: تبين أسماء السيرفرات اللي داخله (edition.cnn.com، cdn.cnn.com ...)
+    const sub = el("tr", undefined, openSites.has(key) ? "" : "hidden"); const td = el("td"); td.colSpan = 6;
+    td.append(el("div", names.map(n => `${n.domain} ×${n.visits}` + (n.risk !== "none" ? ` ⚠ ${RISK[n.risk]}` : "")).join(" · "), "muted domain"));
+    sub.append(td);
+    tr.onclick = () => { sub.classList.toggle("hidden"); sub.classList.contains("hidden") ? openSites.delete(key) : openSites.add(key); };
+    body.append(tr, sub);
   }
 }
 

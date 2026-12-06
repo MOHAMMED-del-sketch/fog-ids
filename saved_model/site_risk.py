@@ -86,6 +86,73 @@ def registered_domain(name):
     return ".".join(labels[-2:])
 
 
+# ========== اسم التطبيق والموقع الأصلي (للعرض بس، الفحص يبقى على كل اسم) ==========
+# لما تفتح موقع، الموبايل يتصل بعشرات الأسماء: الموقع نفسه، سيرفرات صوره، الإعلانات، وخدمات الآيفون بالخلفية.
+# هنا نسمّي التطبيقات المشهورة من أسماء سيرفراتها، ونأشر الخلفية حتى اللوحة تخفيها افتراضياً.
+# المفتاح ينطابق على آخر الاسم (i.instagram.com -> instagram.com)، والأطول يغلب (youtubei.googleapis.com).
+APPS = {
+    "instagram.com": "Instagram", "cdninstagram.com": "Instagram", "ig.me": "Instagram",
+    "facebook.com": "Facebook", "fb.com": "Facebook", "fbcdn.net": "Facebook / Instagram", "fbsbx.com": "Facebook",
+    "messenger.com": "Messenger", "threads.net": "Threads", "threads.com": "Threads",
+    "whatsapp.com": "WhatsApp", "whatsapp.net": "WhatsApp", "wa.me": "WhatsApp",
+    "snapchat.com": "Snapchat", "sc-cdn.net": "Snapchat", "snap.com": "Snapchat", "sc-static.net": "Snapchat",
+    "snapkit.com": "Snapchat",
+    "tiktok.com": "TikTok", "tiktokv.com": "TikTok", "tiktokcdn.com": "TikTok", "tiktokcdn-us.com": "TikTok",
+    "tiktokcdn-eu.com": "TikTok", "byteoversea.com": "TikTok", "ibytedtos.com": "TikTok", "musical.ly": "TikTok",
+    "youtube.com": "YouTube", "ytimg.com": "YouTube", "googlevideo.com": "YouTube", "youtu.be": "YouTube",
+    "youtubei.googleapis.com": "YouTube", "youtube.googleapis.com": "YouTube",
+    "telegram.org": "Telegram", "t.me": "Telegram", "telegram.me": "Telegram", "cdn-telegram.org": "Telegram",
+    "twitter.com": "X (Twitter)", "x.com": "X (Twitter)", "twimg.com": "X (Twitter)", "t.co": "X (Twitter)",
+    "netflix.com": "Netflix", "nflxvideo.net": "Netflix", "nflximg.net": "Netflix", "nflxext.com": "Netflix",
+    "spotify.com": "Spotify", "scdn.co": "Spotify", "spotifycdn.com": "Spotify",
+    "gmail.com": "Gmail", "mail.google.com": "Gmail", "google.com": "Google",
+    "viber.com": "Viber", "discord.com": "Discord", "discord.gg": "Discord", "discordapp.com": "Discord",
+    "discordapp.net": "Discord", "pubgmobile.com": "PUBG", "igamecj.com": "PUBG", "linkedin.com": "LinkedIn",
+    "licdn.com": "LinkedIn", "pinterest.com": "Pinterest", "pinimg.com": "Pinterest", "reddit.com": "Reddit",
+    "redd.it": "Reddit", "redditmedia.com": "Reddit", "chatgpt.com": "ChatGPT", "openai.com": "ChatGPT",
+    "claude.ai": "Claude",
+}
+APPLE_SYSTEM, ADS, CDN = "خدمات الآيفون (Apple)", "إعلانات وتتبع", "سيرفرات توزيع (CDN)"
+BACKGROUND = {
+    **dict.fromkeys(("apple.com", "icloud.com", "mzstatic.com", "apple-dns.net", "aaplimg.com", "cdn-apple.com",
+                     "icloud-content.com", "apple-cloudkit.com", "apple-mapkit.com", "apple-livephotoskit.com",
+                     "apple.news", "itunes.com"), APPLE_SYSTEM),
+    **dict.fromkeys(("googleapis.com", "gstatic.com", "gvt1.com", "gvt2.com", "google-analytics.com",
+                     "googletagmanager.com", "googleadservices.com", "doubleclick.net", "googlesyndication.com",
+                     "app-measurement.com", "crashlytics.com", "firebaseio.com", "firebaseinstallations.googleapis.com",
+                     "facebook.net", "adnxs.com", "amazon-adsystem.com", "scorecardresearch.com", "criteo.com",
+                     "criteo.net", "taboola.com", "outbrain.com", "branch.io", "adjust.com", "appsflyer.com",
+                     "appsflyersdk.com", "onesignal.com", "hotjar.com", "chartbeat.net", "chartbeat.com",
+                     "newrelic.com", "nr-data.net", "sentry.io", "segment.io", "mixpanel.com", "amplitude.com",
+                     "pubmatic.com", "rubiconproject.com", "casalemedia.com", "moatads.com", "adsrvr.org"), ADS),
+    **dict.fromkeys(("akamai.net", "akamaiedge.net", "akamaihd.net", "akadns.net", "edgekey.net", "edgesuite.net",
+                     "cloudfront.net", "amazonaws.com", "fastly.net", "fastly-edge.com", "cloudflare.com",
+                     "cloudflare.net", "azureedge.net", "trafficmanager.net", "googleusercontent.com"), CDN),
+}
+
+
+def _suffixes(name):
+    labels = name.split(".")
+    return [".".join(labels[i:]) for i in range(len(labels) - 1)]  # من الأطول للأقصر
+
+
+def describe(name):
+    """{'site': الموقع الأصلي, 'app': اسم التطبيق او نوع الخلفية او None, 'background': هل تنخفي افتراضياً}.
+    www.apple.com او apple.com نفسه مو خلفية (فتحه بيده)، بس gsp-ssl.ls.apple.com خلفية.
+    موقع إعلانات او CDN = خلفية دائماً، حتى ويا www."""
+    suffixes = _suffixes(name)
+    app_at = next((i for i, s in enumerate(suffixes) if s in APPS), None)
+    bg_at = next((i for i, s in enumerate(suffixes) if s in BACKGROUND), None)
+    site = registered_domain(name)
+    background = bg_at is not None and (app_at is None or bg_at <= app_at)
+    # apple.com او www.apple.com = فتحه بيده. بس www.googletagmanager.com يبقى إعلانات
+    if background and BACKGROUND[suffixes[bg_at]] == APPLE_SYSTEM and name in (site, "www." + site):
+        background = False
+    if background:
+        return {"site": site, "app": BACKGROUND[suffixes[bg_at]], "background": True}
+    return {"site": site, "app": APPS[suffixes[app_at]] if app_at is not None else None, "background": False}
+
+
 def _entropy(s):
     counts = Counter(s)
     return -sum(n / len(s) * math.log2(n / len(s)) for n in counts.values())

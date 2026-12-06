@@ -422,11 +422,11 @@ def signatures_batch(data: SignatureBatch, user=Depends(require("analyst"))):
 
 # ========== المواقع اللي تفتحها الأجهزة (site_risk.py) ==========
 class SiteVisit(BaseModel):
-    """اسم موقع من سجلات Zeek (dns.log query، ssl.log server_name، http.log host) يرسله zeek_collector.py."""
+    """اسم موقع من سجلات Zeek (dns.log query، ssl.log و quic.log server_name، http.log host) يرسله zeek_collector.py."""
     ts: float | None = None
     src_ip: str = Field(max_length=64)
     domain: str = Field(max_length=253)
-    source: Literal["dns", "tls", "http"] = "dns"
+    source: Literal["dns", "tls", "http", "quic"] = "dns"
     # العنوان اللي راح له الجهاز (جواب DNS او طرف اتصال TLS/HTTP): إنذارات الشبكة تعرف منه اسم الموقع
     ips: list[str] = Field(default_factory=list, max_length=20)
     repeat: bool = False  # نفس زيارة قبل شوية بس عنوان جديد: نحفظ العنوان بس، ما تنحسب زيارة
@@ -437,8 +437,32 @@ class SiteBatch(BaseModel):
 
 
 def _site_row(row):
-    """درجة الخطورة تنحسب من جديد وقت العرض: لو القوائم الخبيثة تحدثت، الموقع القديم يبين خطير هسه."""
-    return {**row, **site_risk.assess(row["domain"], INTEL)}
+    """درجة الخطورة تنحسب من جديد وقت العرض: لو القوائم الخبيثة تحدثت، الموقع القديم يبين خطير هسه.
+    ويا اسم التطبيق والموقع الأصلي (cdn.cnn.com -> cnn.com) وهل هو خدمة خلفية."""
+    return {**row, **site_risk.assess(row["domain"], INTEL), **site_risk.describe(row["domain"])}
+
+
+def _group_sites(rows):
+    """سطر لكل (جهاز، تطبيق او موقع أصلي): edition.cnn.com و cdn.cnn.com = cnn.com، و i.instagram.com
+    و scontent.cdninstagram.com = Instagram. الخطورة = أخطر اسم بالمجموعة، والأسماء تنعرض داخلها."""
+    groups = {}
+    for r in rows:
+        key = (r["src_ip"], r["app"] or r["site"])
+        g = groups.get(key)
+        if g is None:
+            g = groups[key] = {"src_ip": r["src_ip"], "site": r["site"], "app": r["app"], "background": True,
+                               "visits": 0, "first_ts": r["first_ts"], "last_ts": r["last_ts"], "risk": "none",
+                               "score": -1, "reasons": [], "names": []}
+        g["visits"] += r["visits"]
+        g["first_ts"], g["last_ts"] = min(g["first_ts"], r["first_ts"]), max(g["last_ts"], r["last_ts"])
+        g["background"] = g["background"] and r["background"]
+        g["names"].append({"domain": r["domain"], "visits": r["visits"], "risk": r["risk"]})
+        if r["score"] > g["score"]:
+            g.update(risk=r["risk"], score=r["score"], reasons=r["reasons"])
+    out = sorted(groups.values(), key=lambda g: -g["last_ts"])
+    for g in out:
+        g["names"] = sorted(g["names"], key=lambda n: -n["visits"])[:20]
+    return out
 
 
 @app.post("/sites/batch")
@@ -472,12 +496,20 @@ def sites_batch(data: SiteBatch, user=Depends(require("analyst"))):
 
 @app.get("/sites")
 def list_sites(hours: float = 24, src_ip: str | None = None, risky: bool = False, limit: int = 300,
-               user=Depends(require("viewer"))):
-    """المواقع اللي فتحها كل جهاز خلال آخر hours ساعة. risky=true: بس اللي بيها علامة خطورة (low وفوك)."""
+               group: bool = False, background: bool = True, user=Depends(require("viewer"))):
+    """المواقع اللي فتحها كل جهاز خلال آخر hours ساعة. risky=true: بس اللي بيها علامة خطورة (low وفوك).
+    group=true: سطر لكل تطبيق او موقع أصلي. background=false: يخفي خدمات الآيفون والإعلانات والـ CDN،
+    الا إذا بيها خطورة (الإخفاء للعرض بس، الفحص والإنذار يبقون على كل اسم)."""
     since = time.time() - min(max(hours, 0.1), 24 * 90) * 3600
-    sites = storage.get_store().list_sites(since, src_ip=src_ip or None, min_score=20 if risky else 0,
-                                           limit=min(max(limit, 1), 2000))
-    return {"since": since, "devices": storage.get_store().site_devices(since), "sites": [_site_row(s) for s in sites]}
+    limit = min(max(limit, 1), 2000)
+    store = storage.get_store()
+    # التجميع يقلّل الأسطر، فنجيب اكثر حتى يبقى عدد زين بعد الجمع والإخفاء
+    rows = [_site_row(s) for s in store.list_sites(since, src_ip=src_ip or None, min_score=20 if risky else 0,
+                                                   limit=2000 if group or not background else limit)]
+    sites = _group_sites(rows) if group else rows
+    if not background:
+        sites = [s for s in sites if not s["background"] or s["risk"] != "none"]
+    return {"since": since, "devices": store.site_devices(since), "sites": sites[:limit]}
 
 
 @app.get("/changes")

@@ -10,7 +10,7 @@
 تدوير الملف (log rotation): لما Zeek يبدل الملف كل ساعة، الجامع يحس (الحجم صغر او الملف تبدل) ويبدي من أوله.
 لو الـ API واكف: يعيد المحاولة بانتظار يتضاعف (لحد دقيقة) وما يضيّع الدفعة.
 المفتاح: --key او FOG_COLLECTOR_KEY (مستخدم بصلاحية analyst مخصص للجامع).
-أسماء المواقع: يتابع هم dns.log و ssl.log و http.log بنفس المجلد ويرسلها لـ /sites/batch (تبويب "المواقع" باللوحة).
+أسماء المواقع: يتابع هم dns.log و ssl.log و http.log و quic.log بنفس المجلد ويرسلها لـ /sites/batch (تبويب "المواقع" باللوحة).
 --no-sites يطفي هذا.
 مجلد السجلات انحذف وانخلق من جديد (zeekctl يسويها لما يرجع يشتغل بعد إعادة تشغيل الجهاز): داخل Docker الجامع
 يبقى يشوف المجلد القديم المحذوف وما يوصله ولا سطر. فيطلع برسالة، وDocker يعيد تشغيله (restart: unless-stopped)
@@ -73,7 +73,10 @@ class Parser:
 
 
 # ========== أسماء المواقع (dns.log، ssl.log، http.log بنفس مجلد conn.log) -> /sites/batch ==========
-SITE_LOGS = {"dns.log": ("query", "dns"), "ssl.log": ("server_name", "tls"), "http.log": ("host", "http")}
+# quic.log: إنستغرام وفيسبوك وجوجل ويوتيوب يستعملون QUIC (HTTP/3 على UDP) هواية، واسم الموقع يبين بيه مثل TLS.
+# Zeek 6.1 وفوك يكتبه؛ النسخ الأقدم ما تسوي الملف والجامع يكمل عادي
+SITE_LOGS = {"dns.log": ("query", "dns"), "ssl.log": ("server_name", "tls"), "http.log": ("host", "http"),
+             "quic.log": ("server_name", "quic")}
 SITE_REPEAT_SECONDS = 300  # نفس الجهاز ونفس الموقع خلال 5 دقايق = زيارة وحدة (الموبايل يسأل DNS كل شوية)
 
 
