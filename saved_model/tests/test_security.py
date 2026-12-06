@@ -204,6 +204,39 @@ def test_rate_limit(monkeypatch):
     assert [c.post("/echo", json={}).status_code for _ in range(5)] == [200, 200, 200, 429, 429]
 
 
+def test_collector_has_its_own_limit_on_batch_paths_only(monkeypatch, secure, fresh_store):
+    """الجامع يرسل المواقع كل ثانية: عداد خاص بيه على أبواب الدفعات، والحد العادي ما يتغير لأي أحد."""
+    monkeypatch.setattr(security, "RATE_LIMIT", 3)
+    monkeypatch.setattr(security, "INGEST_RATE_LIMIT", 6)
+    app = FastAPI()
+    security.install(app)
+
+    @app.post("/sites/batch")
+    def batch(body: dict, user=Depends(require("analyst"))):
+        return body
+
+    @app.post("/echo")
+    def echo(body: dict, user=Depends(require("viewer"))):
+        return body
+
+    c = TestClient(app)
+    collector, viewer = h(fresh_store.add_user("zeek", "analyst")), h(fresh_store.add_user("screen", "viewer"))
+    assert [c.post("/sites/batch", json={}, headers=collector).status_code for _ in range(7)] == [200] * 6 + [429]
+    # الجامع خلص عداده الخاص، بس عداده العادي باقي: وحدة ما تاكل من الثانية
+    assert [c.post("/echo", json={}, headers=collector).status_code for _ in range(4)] == [200] * 3 + [429]
+    # viewer ومفتاح مزيف على نفس الباب: الحد العادي (3)، مو حد الجامع
+    assert [c.post("/sites/batch", json={}, headers=viewer).status_code for _ in range(4)] == [403] * 3 + [429]
+    fake = h("fog_fake")
+    assert [c.post("/sites/batch", json={}, headers=fake).status_code for _ in range(4)] == [401] * 3 + [429]
+
+
+def test_changes_returns_latest_ids(fresh_store):
+    assert client.get("/changes").json() == {"alert": 0, "site": 0}
+    fresh_store.record_alert("network", "flood", "high", "10.0.0.5", {})
+    client.post("/sites/batch", json={"visits": [{"src_ip": "10.0.0.5", "domain": "example.com"}]})
+    assert client.get("/changes").json() == {"alert": 1, "site": 1}
+
+
 def test_redis_limiter_shared_between_servers():
     import fakeredis
     server = fakeredis.FakeServer()

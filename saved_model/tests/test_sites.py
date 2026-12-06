@@ -150,6 +150,12 @@ def test_batch_stores_site_addresses(fresh_store):
                      ("10.42.0.50", "151.101.64.81"): {"domain": "www.bbc.com", "source": "tls"}}
 
 
+def test_collector_sends_site_names_every_second():
+    """قبل كل 10 ثواني + اللوحة كل 30: الموقع كان يتأخر لحد 40 ثانية."""
+    import inspect
+    assert inspect.signature(zeek_collector.run_sites).parameters["flush_seconds"].default <= 1.0
+
+
 def test_dns_answer_beats_tls_name(fresh_store):
     """برنامج خبيث يكتب بـ TLS اسم apple.com وهو رايح لعنوان ثاني: جواب DNS للعنوان يغلب."""
     fresh_store.add_ip_names([

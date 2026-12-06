@@ -633,6 +633,12 @@ class Store:
                     table[key] = {"domain": r.domain, "source": r.source}
         return {(s, d): mine.get((s, d)) or anyone[d] for s, d in pairs if (s, d) in mine or d in anyone}
 
+    def latest_ids(self):
+        """آخر رقم إنذار وآخر رقم زيارة: اللوحة تسأل كل ثانيتين وتعيد التحميل بس إذا تغيّر (max على المفتاح الأساسي = سريع)."""
+        with self.engine.connect() as c:
+            return {"alert": c.execute(select(func.max(alerts.c.id))).scalar() or 0,
+                    "site": c.execute(select(func.max(site_visits.c.id))).scalar() or 0}
+
     def site_devices(self, since, risky_score=20):
         """كل جهاز: كم موقع فتح، وكم واحد منها بيه علامة خطورة."""
         risky = func.count(func.distinct(case((site_visits.c.score >= risky_score, site_visits.c.domain))))

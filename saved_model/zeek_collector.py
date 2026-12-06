@@ -104,8 +104,9 @@ def site_converter(field, source):
     return convert
 
 
-def run_sites(folder, sender, once=False, flush_seconds=10.0, batch_size=500):
-    """يتابع سجلات المواقع سوا، ويرسل كل 10 ثواني (حد الطلبات بالدقيقة مشترك ويا دفعات conn.log)."""
+def run_sites(folder, sender, once=False, flush_seconds=1.0, batch_size=500):
+    """يتابع سجلات المواقع سوا، ويرسل كل ثانية لو اكو جديد حتى الموقع يبين باللوحة فوراً
+    (الجامع عنده حد طلبات خاص بأبواب الدفعات: FOG_INGEST_RATE_LIMIT)."""
     readers = [(follow(os.path.join(folder, name), once), Parser(site_converter(*spec)))
                for name, spec in SITE_LOGS.items()]
     seen, batch, last, totals = {}, [], time.time(), {"sent": 0, "alerts": 0}

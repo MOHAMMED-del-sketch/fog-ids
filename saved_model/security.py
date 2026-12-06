@@ -24,6 +24,9 @@
 
 باقي الإعدادات:
   FOG_RATE_LIMIT  طلبات POST بالدقيقة لكل مستخدم/IP (الافتراضي 60، و 0 يلغي الحد)
+  FOG_INGEST_RATE_LIMIT  حد منفصل للجامعات (Zeek / Suricata) على أبواب الدفعات بس، بمفتاح analyst صحيح
+                  (الافتراضي 240: المواقع كل ثانية + الاتصالات والتواقيع كل ثانيتين). الباقي يبقى على FOG_RATE_LIMIT.
+                  0 = الجامع ياخذ الحد العادي مثل الكل
   FOG_REDIS_URL   عداد الطلبات بـ Redis: يشتغل صح على اكثر من سيرفر ويبقى بعد إعادة التشغيل
 """
 import hmac
@@ -46,6 +49,8 @@ if fog_crypto.PRODUCTION:  # هنا مو بس run_server: حتى لو احد ش�
 
 API_KEY = os.getenv("FOG_API_KEY", "")
 RATE_LIMIT = int(os.getenv("FOG_RATE_LIMIT", "60"))
+INGEST_RATE_LIMIT = int(os.getenv("FOG_INGEST_RATE_LIMIT", "240"))
+INGEST_PATHS = {"/predict/batch", "/sites/batch", "/signatures/batch"}  # الأبواب اللي يستعملها الجامع
 DEV_MODE = os.getenv("FOG_DEV_MODE", "") == "1"
 REQUIRE_MFA = os.getenv("FOG_REQUIRE_MFA", "1") != "0"
 BOOTSTRAP_TTL_SECONDS = 15 * 60
@@ -55,7 +60,8 @@ WINDOW_SECONDS = 60
 ROLE_RANK = {"viewer": 1, "analyst": 2, "admin": 3}
 OIDC = {k: os.getenv(f"FOG_OIDC_{k.upper()}", "") for k in ("issuer", "audience", "jwks_url")}
 OIDC_ROLE_CLAIM = os.getenv("FOG_OIDC_ROLE_CLAIM", "fog_role")
-UNAUDITED = {"/", "/health", "/ui", "/soc", "/favicon.ico", "/metrics"}
+# /changes: اللوحة تسأله كل ثانيتين (رقمين بس)، لو ينسجل يغرق سجل التدقيق بـ 40 ألف سطر باليوم لكل شاشة
+UNAUDITED = {"/", "/health", "/ui", "/soc", "/favicon.ico", "/metrics", "/changes"}
 
 SECURITY_HEADERS = {
     "X-Content-Type-Options": "nosniff",
@@ -303,8 +309,15 @@ def flush_audit():
 
 
 # ========== الـ middleware ==========
+def _is_collector(request):
+    """مفتاح صحيح بصلاحية analyst او أعلى. مفتاح مزيف او ناقص يرجع للحد العادي."""
+    user = identify(request)
+    return bool(user and not user.get("bootstrap") and ROLE_RANK[user["role"]] >= ROLE_RANK["analyst"])
+
+
 def install(app):
     limiter = make_limiter(RATE_LIMIT)
+    ingest_limiter = make_limiter(INGEST_RATE_LIMIT)
 
     def reject(status, detail):
         return JSONResponse({"detail": detail}, status_code=status, headers=SECURITY_HEADERS)
@@ -323,7 +336,12 @@ def install(app):
             # العداد على المفتاح لو موجود (حتى مستخدمين ورا نفس الـ NAT ما يأثرون على بعض) وإلا على الـ IP
             cred = credential(request)
             who = storage.hash_key(cred)[:16] if cred else ip
-            if limiter and not await run_in_threadpool(limiter.allow, who):
+            # الجامع يرسل المواقع كل ثانية: ياخذ عداد خاص بيه على أبواب الدفعات بس، والكل يبقون على الحد العادي
+            if (limiter and ingest_limiter and cred and request.url.path in INGEST_PATHS
+                    and await run_in_threadpool(_is_collector, request)):
+                if not await run_in_threadpool(ingest_limiter.allow, "ingest:" + who):
+                    return reject(429, "Too many requests, try again in a minute.")
+            elif limiter and not await run_in_threadpool(limiter.allow, who):
                 return reject(429, "Too many requests, try again in a minute.")
         response = await call_next(request)
         for name, value in SECURITY_HEADERS.items():

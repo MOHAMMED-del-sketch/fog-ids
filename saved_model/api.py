@@ -480,6 +480,12 @@ def list_sites(hours: float = 24, src_ip: str | None = None, risky: bool = False
     return {"since": since, "devices": storage.get_store().site_devices(since), "sites": [_site_row(s) for s in sites]}
 
 
+@app.get("/changes")
+def changes(user=Depends(require("viewer"))):
+    """رقمين بس (آخر إنذار وآخر زيارة موقع): اللوحة تسأل كل ثانيتين وتحدّث نفسها لما يتغيرون."""
+    return storage.get_store().latest_ids()
+
+
 @app.get("/sites/check")
 def check_site(domain: str, user=Depends(require("viewer"))):
     """فحص يدوي لاسم موقع (بدون ما ينحفظ)."""

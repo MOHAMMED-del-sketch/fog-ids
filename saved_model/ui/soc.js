@@ -50,9 +50,22 @@ document.querySelectorAll("[data-tab]").forEach(b => b.onclick = () => {
   ["incidents","sites","labels","baseline","audit"].forEach(t => $("tab-" + t).classList.toggle("hidden", t !== tab));
   ({ incidents: loadIncidents, sites: loadSites, labels: loadLabels, baseline: loadBaseline, audit: loadAudit })[tab]();
 });
-// شاشة عرض تبقى مفتوحة: الحوادث والمواقع تتحدث لحالها كل 30 ثانية
-setInterval(() => { if (!me || document.hidden) return; loadCards().catch(() => {});
-  if (tab === "incidents") loadIncidents().catch(() => {}); else if (tab === "sites") loadSites().catch(() => {}); }, 30000);
+// شاشة عرض تبقى مفتوحة: كل ثانيتين نسأل /changes (رقمين بس)، ونعيد التحميل بس لما يجي إنذار او موقع جديد.
+// وكل 30 ثانية تحميل كامل (تغيير حالة حادثة من شاشة ثانية). ما نحدّث والمستخدم فاتح قائمة، حتى ما تنسد بيده
+let seen = null, lastFull = 0, busy = false;
+setInterval(async () => {
+  if (!me || document.hidden || busy || (document.activeElement && document.activeElement.tagName === "SELECT")) return;
+  busy = true;
+  try {
+    const now = await api("/changes"), full = Date.now() - lastFull >= 30000;
+    const newAlert = !seen || now.alert !== seen.alert, newSite = !seen || now.site !== seen.site;
+    seen = now;
+    if (full) lastFull = Date.now();
+    if (full || newAlert) await loadCards();
+    if (tab === "incidents" && (full || newAlert)) await loadIncidents();
+    else if (tab === "sites" && (full || newSite || newAlert)) await loadSites();
+  } catch (e) {} finally { busy = false; }
+}, 2000);
 $("refresh").onclick = loadIncidents; $("f-status").onchange = loadIncidents; $("f-source").onchange = loadIncidents;
 
 async function loadCards() {
