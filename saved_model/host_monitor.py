@@ -9,12 +9,15 @@
 يكشف:
   horizontal_scan / vertical_scan / flood   خلال دقيقة
   persistent_failed_connections             بوت يعيد المحاولة على سيرفر C&C (20 محاولة فاشلة بـ 10 دقايق)
-  slow_scan                                 المهاجم الصبور: 100 عنوان مختلف ما ردوا خلال 24 ساعة (low-and-slow)
+  slow_scan                                 المهاجم الصبور: 100 عنوان مختلف ما ردوا خلال 24 ساعة (low-and-slow).
+                                            ما تنحسب: multicast/broadcast، والعناوين اللي الجهاز سأل DNS عن اسمها
+                                            (الموبايل يفتح اتصالات مسبقة لمواقع وما يكملها؛ الفاحص ما يسأل عن أسماء)
 (جربنا كشف الانتظام "beaconing" وما كشف C&C بـ IoT-23 وزاد الإنذار الكاذب، فما اعتمدناه.)
 
 الحالة بالذاكرة افتراضياً، وبـ Redis لو انضبط FOG_REDIS_URL: تبقى بعد إعادة التشغيل وتتشارك بين السيرفرات
 (شغّل Redis مع AOF حتى ما تضيع: redis-server --appendonly yes).
 """
+import ipaddress
 import json
 import secrets
 from collections import defaultdict, deque
@@ -55,17 +58,20 @@ class MemoryState:
         return len(q)
 
     def unanswered_hosts(self, src, dst, ts, replied):
+        """-> (عدد العناوين اللي ما ردت خلال 24 ساعة، هل هذا العنوان انضاف هسه لأول مرة)"""
         seen = self.unanswered[src]
+        added = False
         if replied:
             seen.pop(dst, None)  # السيرفر رد: موجود فعلاً، مو هدف فحص
         else:
+            added = dst not in seen
             seen[dst] = ts
         if len(seen) > MAX_TRACKED or (seen and min(seen.values()) < ts - SLOW_WINDOW_SECONDS):
             for d in [d for d, t in seen.items() if t < ts - SLOW_WINDOW_SECONDS]:
                 del seen[d]
             while len(seen) > MAX_TRACKED:
                 del seen[min(seen, key=seen.get)]
-        return len(seen)
+        return len(seen), added
 
 
 class RedisState:
@@ -104,24 +110,28 @@ class RedisState:
         if replied:
             pipe.zrem(k, dst)
         else:
-            pipe.zadd(k, {dst: ts})
+            pipe.zadd(k, {dst: ts})  # يرجع 1 لو العنوان جديد، 0 لو كان موجود (بس تحدث وقته)
         pipe.zremrangebyscore(k, "-inf", ts - SLOW_WINDOW_SECONDS)
         pipe.zremrangebyrank(k, 0, -MAX_TRACKED - 1)
         pipe.expire(k, SLOW_WINDOW_SECONDS * 2)
         pipe.zcard(k)
-        return pipe.execute()[-1]
+        out = pipe.execute()
+        return out[-1], (not replied) and out[0] == 1
 
 
 class HostMonitor:
     def __init__(self, state=None):
         self.state = state or MemoryState()
 
-    def update(self, src, dst, port, ts, replied):
+    def update(self, src, dst, port, ts, replied, named=False):
+        """named = الجهاز سأل DNS عن اسم ورجع له هذا العنوان. الفاحص يمشي على عناوين بدون أسماء، فهذا مو هدف فحص."""
         attempts = self.state.failure((src, dst, port), ts, replied)
         if attempts >= RETRY_ATTEMPTS:
             return {"behavior": "persistent_failed_connections", "attempts": attempts, "target": f"{dst}:{port}"}
         q = self.state.add_event(src, ts, dst, port, replied)
-        slow = self.state.unanswered_hosts(src, dst, ts, replied)
+        slow, added = 0, False
+        if replied or (scan_target(dst) and not named):
+            slow, added = self.state.unanswered_hosts(src, dst, ts, replied)
         if len(q) >= 10:
             hosts = {e[1] for e in q}
             no_reply = sum(not e[3] for e in q) / len(q)
@@ -133,9 +143,21 @@ class HostMonitor:
                 return {"behavior": "vertical_scan", "distinct_ports": len(ports), "target": dst}
             if len(same_dst) >= FLOOD_CONNECTIONS:
                 return {"behavior": "flood", "connections": len(same_dst), "target": dst}
-        if slow >= SLOW_SCAN_HOSTS:
+        # إنذار مرة وحدة كل 100 عنوان جديد ما رد (100، 200، ...)، مو على كل اتصال بعد ما يعبر الحد:
+        # قبل كان الجهاز يطلع مئات الإنذارات حتى على اتصالاته الناجحة
+        if added and slow >= SLOW_SCAN_HOSTS and slow % SLOW_SCAN_HOSTS == 0:
             return {"behavior": "slow_scan", "unanswered_hosts_24h": slow}
         return None
+
+
+def scan_target(dst):
+    """عنوان ممكن يكون هدف فحص. multicast/broadcast (mDNS، SSDP، AirPlay) و link-local ما يردون بطبيعتهم."""
+    try:
+        ip = ipaddress.ip_address(str(dst))
+    except ValueError:
+        return True  # "?" او اسم: نحسبه مثل قبل
+    return not (ip.is_multicast or ip.is_link_local or ip.is_unspecified or ip.is_loopback
+                or str(ip) == "255.255.255.255")
 
 
 def make_monitor():

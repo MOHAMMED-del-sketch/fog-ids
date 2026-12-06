@@ -36,6 +36,27 @@ def test_slow_scan_over_hours(state):
 
 
 @pytest.mark.parametrize("state", states(), ids=["memory", "redis"])
+def test_slow_scan_alerts_once_per_hundred_not_every_connection(state):
+    """قبل: بعد ما الجهاز يعبر 100 عنوان، كل اتصال (حتى الناجح) يطلع إنذار، فطلعت مئات الإنذارات."""
+    mon = HostMonitor(state)
+    hits = [mon.update("10.0.0.8", f"10.6.{i // 250}.{i % 250}", 22, 1000.0 + i * 600, False) for i in range(140)]
+    hits += [mon.update("10.0.0.8", "10.6.0.1", 22, 1000.0 + 140 * 600, False)]  # نفس العنوان مرة ثانية
+    hits += [mon.update("10.0.0.8", f"8.8.8.{i}", 443, 1000.0 + 141 * 600 + i, True) for i in range(5)]
+    assert [h["unanswered_hosts_24h"] for h in hits if h] == [100]
+
+
+@pytest.mark.parametrize("state", states(), ids=["memory", "redis"])
+def test_multicast_and_named_addresses_are_not_scan_targets(state):
+    """الموبايل: mDNS/SSDP ما ترد بطبيعتها، واتصالات مسبقة لمواقع سأل عنها DNS وما كمّلها."""
+    mon = HostMonitor(state)
+    multicast = [mon.update("10.0.0.9", f"239.255.{i // 250}.{i % 250}", 1900, 100.0 + i * 600, False)
+                 for i in range(150)]
+    named = [mon.update("10.0.0.9", f"17.{i // 250}.0.{i % 250}", 443, 100_000.0 + i * 600, False, named=True)
+             for i in range(150)]
+    assert not any(multicast) and not any(named)
+
+
+@pytest.mark.parametrize("state", states(), ids=["memory", "redis"])
 def test_normal_client_is_quiet(state):
     mon = HostMonitor(state)
     results = [mon.update("10.0.0.3", f"10.0.2.{i % 5}", 443, 100.0 + i * 30, True) for i in range(300)]

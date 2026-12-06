@@ -240,6 +240,18 @@ def test_alert_shows_site_name_and_known_services_are_calmed(fixed_score, fresh_
     assert inc["domains"][0]["value"] in ("shop.example.net", "www.apple.com") and inc["kinds"][0]["count"] == 2
 
 
+def test_unanswered_connections_to_resolved_sites_are_not_a_slow_scan(fixed_score, fresh_store):
+    """الموبايل يفتح اتصالات مسبقة لمواقع سأل عنها DNS وما يكملها. هذا مو فحص بطيء."""
+    fixed_score(0.1)
+    t = 5_000_000.0
+    fresh_store.add_ip_names([{"ts": t + i * 600 - 5, "src_ip": "10.42.0.31", "ip": f"17.2.0.{i}",
+                               "domain": f"s{i}.apple.com", "source": "dns"} for i in range(120)])
+    rows = [dict(DNS_CONNECTION, src_ip="10.42.0.31", dst_ip=f"17.2.0.{i}", dst_port=443, proto="tcp",
+                 dst_pkts=0, dst_bytes=0, dst_ip_bytes=0, ts=t + i * 600) for i in range(120)]
+    r = client.post("/predict/batch", json={"connections": rows}).json()
+    assert not [x for x in r["results"] if x.get("behavior_alert")]
+
+
 def test_infinite_values_do_not_crash():
     r = client.post("/predict", content=json.dumps({**DNS_CONNECTION, "duration": float("inf")}),
                     headers={"Content-Type": "application/json"})

@@ -279,8 +279,10 @@ def analyze_connections(connections):
     anomaly = baseline.anomaly_scores(df) if baseline is not None else [None] * len(df)
     store = storage.get_store()
     # اسم الموقع لكل اتصال ممكن يطلع إنذار، باستعلام واحد للدفعة (من dns.log/ssl.log عبر /sites/batch)
+    # + الاتصالات اللي ما انرد عليها: مراقب السلوك ما يحسب عنوان سأل الجهاز DNS عن اسمه كهدف فحص
     suspect = [i for i, c in enumerate(connections) if c.get("dst_ip") and (
-        scores[i] >= BLOCK_THRESHOLD or (anomaly[i] is not None and anomaly[i] >= baseline.threshold))]
+        scores[i] >= BLOCK_THRESHOLD or (anomaly[i] is not None and anomaly[i] >= baseline.threshold)
+        or c["dst_pkts"] <= 0)]
     names = _names_for([connections[i] for i in suspect], store)
     for i in suspect:  # ماكو اسم = نتذكر هالشي هم، حتى ما نسأل القاعدة مرة ثانية لنفس الاتصال
         names.setdefault((connections[i].get("src_ip"), connections[i].get("dst_ip")), None)
@@ -294,8 +296,9 @@ def analyze_connections(connections):
             log_gray_zone(conn, attack_probability, types[i], X.iloc[i].to_dict())
         behavior = None
         if conn.get("src_ip") and conn.get("ts") is not None:
+            resolved = names.get((conn["src_ip"], conn.get("dst_ip")))
             behavior = monitor.update(conn["src_ip"], conn.get("dst_ip") or "?", conn["dst_port"], conn["ts"],
-                                      conn["dst_pkts"] > 0)
+                                      conn["dst_pkts"] > 0, named=bool(resolved and resolved["source"] == "dns"))
         intel = INTEL.match_ip(conn.get("src_ip"), conn.get("dst_ip"))
         signature = SIGNATURES.match(conn.get("src_ip"), conn.get("dst_ip"), conn.get("ts"))
         anomalous = None if anomaly[i] is None else bool(anomaly[i] >= baseline.threshold)
