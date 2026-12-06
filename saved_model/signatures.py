@@ -23,6 +23,14 @@ WINDOW_SECONDS = float(os.getenv("FOG_SIGNATURE_WINDOW", "900"))
 MAX_TRACKED = 50_000  # حد للذاكرة: مهاجم يزوّر ملايين العناوين ما يستنزفها
 
 
+INFORMATIONAL = ("ET INFO", "ET POLICY", "ET HUNTING", "GPL INFO", "GPL POLICY", "SURICATA STREAM")
+
+
+def informational(signature):
+    """قواعد معلومة مو هجوم (Emerging Threats تسميها هيج): استخدام VPN، امتداد دومين مشبوه، تطبيق معين..."""
+    return str(signature).upper().startswith(INFORMATIONAL)
+
+
 def _epoch(value):
     """Suricata يكتب 2026-11-29T10:15:02.123456+0300. نرجع ثواني epoch، او None لو الصيغة غريبة."""
     if isinstance(value, (int, float)):
@@ -104,8 +112,10 @@ class SignatureEvidence:
         self.state = state or MemoryHits()
 
     def remember(self, alert):
-        """بس high و medium ينحسبن دليل. الـ low ضوضاء سياسات."""
-        if alert["severity"] <= 2:
+        """بس high و medium ينحسبن دليل. الـ low ضوضاء سياسات. والقواعد المعلوماتية (ET INFO، ET POLICY،
+        ET HUNTING) تنسجل إنذار لوحدها بس ما تخلي كل اتصالات الجهاز high: قاعدة "موقع .icu" وحدة على الموبايل
+        كانت تخلي 800 اتصال (Snapchat، TikTok...) "دليل مؤكد"."""
+        if alert["severity"] <= 2 and not informational(alert["signature"]):
             self.state.add(alert["src_ip"], alert["ts"] or time.time(), alert["signature"], alert["severity"])
 
     def match(self, src_ip, dst_ip, ts=None):

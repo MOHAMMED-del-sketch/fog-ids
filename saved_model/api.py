@@ -297,8 +297,10 @@ def analyze_connections(connections):
         behavior = None
         if conn.get("src_ip") and conn.get("ts") is not None:
             resolved = names.get((conn["src_ip"], conn.get("dst_ip")))
+            named = bool(resolved and resolved["source"] == "dns")
             behavior = monitor.update(conn["src_ip"], conn.get("dst_ip") or "?", conn["dst_port"], conn["ts"],
-                                      conn["dst_pkts"] > 0, named=bool(resolved and resolved["source"] == "dns"))
+                                      conn["dst_pkts"] > 0, named=named,
+                                      known=named and site_risk.first_party(resolved["domain"]))
         intel = INTEL.match_ip(conn.get("src_ip"), conn.get("dst_ip"))
         signature = SIGNATURES.match(conn.get("src_ip"), conn.get("dst_ip"), conn.get("ts"))
         anomalous = None if anomaly[i] is None else bool(anomaly[i] >= baseline.threshold)

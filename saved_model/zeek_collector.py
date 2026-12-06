@@ -110,10 +110,11 @@ def site_converter(field, source):
     return convert
 
 
-def run_sites(folder, sender, once=False, flush_seconds=1.0, batch_size=500):
+def run_sites(folder, sender, once=False, flush_seconds=1.0, batch_size=500, offsets=None):
     """يتابع سجلات المواقع سوا، ويرسل كل ثانية لو اكو جديد حتى الموقع يبين باللوحة فوراً
     (الجامع عنده حد طلبات خاص بأبواب الدفعات: FOG_INGEST_RATE_LIMIT)."""
-    readers = [(follow(os.path.join(folder, name), once), Parser(site_converter(*spec)))
+    offsets = offsets or Offsets()
+    readers = [(follow(os.path.join(folder, name), once, offsets=offsets), Parser(site_converter(*spec)))
                for name, spec in SITE_LOGS.items()]
     seen, batch, last, totals = {}, [], time.time(), {"sent": 0, "alerts": 0}
 
@@ -121,6 +122,7 @@ def run_sites(folder, sender, once=False, flush_seconds=1.0, batch_size=500):
         nonlocal batch, last
         if batch:
             result = sender.send(batch)
+            offsets.save()
             totals["sent"] += len(batch)
             totals["alerts"] += result.get("alerts", 0)
             for r in result.get("results", []):
@@ -195,8 +197,50 @@ class Sender:
             delay = min(delay * 2, 60)
 
 
-def follow(path, once=False, poll=1.0):
-    """يرجع الأسطر الجديدة، ويرجع لأول الملف لو تبدل (تدوير)."""
+class Offsets:
+    """وين وصلت القراءة بكل ملف (رقم الملف + الموقع)، بملف صغير بمجلد يبقى بعد إعادة التشغيل (FOG_COLLECTOR_STATE_DIR).
+    قبل: كل ما الجامع يعيد تشغيله يقرا سجل الساعة من أوله ويرسل نفس الاتصالات مرة ثانية (إنذارات مكررة).
+    ينحفظ بعد كل دفعة توصل للـ API، فلو الجامع وقف قبل الإرسال يعيد الدفعة بس، ما يضيّعها."""
+
+    def __init__(self, file=None):
+        self.file, self.pos, self.warned = file, {}, False
+        if file:
+            try:
+                with open(file, encoding="utf-8") as f:
+                    self.pos = {k: tuple(v) for k, v in json.load(f).items()}
+            except (OSError, ValueError, TypeError):
+                self.pos = {}  # اول مرة، او الملف تالف: نبدي من أول السجل مثل قبل
+
+    def get(self, path):
+        return self.pos.get(path)
+
+    def set(self, path, identity, position):
+        self.pos[path] = (identity[0], identity[1], position)
+
+    def save(self):
+        if not self.file:
+            return
+        try:
+            tmp = self.file + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(self.pos, f)
+            os.replace(tmp, self.file)  # ملف كامل او القديم، ابداً نص ملف
+        except OSError as error:
+            if not self.warned:
+                print(f"WARNING: cannot save read position to {self.file} ({error})", flush=True)
+                self.warned = True
+
+
+def offsets_for(name, once=False):
+    """ملف الموقع لهذا الجامع، او بدون حفظ (--once، او المجلد مو موجود او ما ينكتب)."""
+    folder = os.getenv("FOG_COLLECTOR_STATE_DIR", "/data")
+    if once or not os.path.isdir(folder) or not os.access(folder, os.W_OK):
+        return Offsets()
+    return Offsets(os.path.join(folder, f"offsets-{name}.json"))
+
+
+def follow(path, once=False, poll=1.0, offsets=None):
+    """يرجع الأسطر الجديدة، ويرجع لأول الملف لو تبدل (تدوير). offsets: يكمّل من وين وقف قبل إعادة التشغيل."""
     position, identity = 0, None
     while True:
         try:
@@ -208,6 +252,17 @@ def follow(path, once=False, poll=1.0):
             time.sleep(poll)
             continue
         current = (stat.st_ino, stat.st_dev) if stat.st_ino else None
+        if identity is None and current and offsets is not None:
+            saved = offsets.get(path)
+            # نفس الملف (مو ملف جديد بعد التدوير او بعد ما Zeek بدّل المجلد) وبعده بنفس الحجم او أكبر
+            if saved and (saved[0], saved[1]) == current and stat.st_size >= saved[2]:
+                position = saved[2]
+                # صيغة TSV: أسماء الأعمدة (#fields) بأول الملف، فنقراها قبل ما نكمّل من النص
+                with open(path, encoding="utf-8", errors="replace") as f:
+                    for line in iter(f.readline, ""):
+                        if not line.startswith("#") or f.tell() > position:
+                            break
+                        yield line
         if identity is not None and (current != identity or stat.st_size < position):
             position = 0  # Zeek بدل الملف
         identity = current
@@ -218,6 +273,8 @@ def follow(path, once=False, poll=1.0):
                 if not line or not line.endswith("\n"):
                     break  # سطر ناقص: Zeek بعده يكتبه
                 position = f.tell()
+                if offsets is not None and current:
+                    offsets.set(path, current, position)
                 yield line
         if once:
             return
@@ -225,14 +282,16 @@ def follow(path, once=False, poll=1.0):
         time.sleep(poll)
 
 
-def run(path, sender, batch_size=500, flush_seconds=2.0, once=False):
+def run(path, sender, batch_size=500, flush_seconds=2.0, once=False, offsets=None):
     parser, batch, last, totals = Parser(), [], time.time(), {"sent": 0, "alerts": 0}
-    for line in follow(path, once):
+    offsets = offsets or Offsets()
+    for line in follow(path, once, offsets=offsets):
         conn = parser.line(line) if line is not None else None
         if conn:
             batch.append(conn)
         if batch and (len(batch) >= batch_size or time.time() - last >= flush_seconds):
             result = sender.send(batch)
+            offsets.save()  # بعد ما الدفعة وصلت: إعادة التشغيل تكمّل من هنا
             totals["sent"] += len(batch)
             totals["alerts"] += result.get("alerts", 0)
             for r in result.get("results", []):
@@ -241,6 +300,7 @@ def run(path, sender, batch_size=500, flush_seconds=2.0, once=False):
             batch, last = [], time.time()
     if batch:
         result = sender.send(batch)
+        offsets.save()
         totals["sent"] += len(batch)
         totals["alerts"] += result.get("alerts", 0)
     return totals
@@ -285,12 +345,15 @@ def main(argv=None):
     site_sender = Sender(args.url, args.key, args.cacert, path="/sites/batch", field="visits")
     if not args.no_sites and not args.once:
         def sites_forever():
-            try:
-                run_sites(folder, site_sender)
-            except SystemExit as error:  # الـ API رفض (مفتاح، نسخة قديمة): نكمل conn.log ونقول ليش
-                print(f"site names stopped: {error}", flush=True)
+            while True:
+                try:
+                    run_sites(folder, site_sender, offsets=offsets_for("sites"))
+                except SystemExit as error:  # الـ API رفض (مفتاح، نسخة قديمة): conn.log يكمل، ونرجع نحاول بعد دقيقة
+                    print(f"site names stopped: {error} - retrying in 60s", flush=True)
+                    time.sleep(60)
         threading.Thread(target=sites_forever, daemon=True, name="sites").start()
-    totals = run(args.conn_log, Sender(args.url, args.key, args.cacert), args.batch, once=args.once)
+    totals = run(args.conn_log, Sender(args.url, args.key, args.cacert), args.batch, once=args.once,
+                 offsets=offsets_for("conn", args.once))
     print(f"done: {totals['sent']} connections sent, {totals['alerts']} alerts", flush=True)
     if not args.no_sites and args.once:
         sites = run_sites(folder, site_sender, once=True)

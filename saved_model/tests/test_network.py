@@ -83,10 +83,11 @@ def test_batch_endpoint(fresh_store):
 def test_scan_is_detected_and_grouped_into_one_incident(fresh_store):
     scan = dict(DNS_CONNECTION, proto="tcp", service="-", conn_state="S0", dst_pkts=0, dst_bytes=0,
                 dst_ip_bytes=0, dst_port=23)
-    last = None
-    for i in range(40):
-        last = client.post("/predict", json={**scan, "src_ip": "10.9.0.66", "dst_ip": f"10.9.1.{i}", "ts": 5000.0 + i}).json()
-    assert last["is_attack"] and last["severity"] == "high" and last["behavior_alert"]["behavior"] == "horizontal_scan"
+    results = [client.post("/predict", json={**scan, "src_ip": "10.9.0.66", "dst_ip": f"10.9.1.{i}",
+                                             "ts": 5000.0 + i}).json() for i in range(40)]
+    hits = [r for r in results if r.get("behavior_alert")]
+    # إنذار الفحص مرة وحدة (مو على كل اتصال بعد ما يعبر الحد)، وبنفس الحادثة ويا إنذارات الموديل
+    assert len(hits) == 1 and hits[0]["severity"] == "high" and hits[0]["behavior_alert"]["behavior"] == "horizontal_scan"
     incidents = [i for i in fresh_store.list_incidents() if i["entity"] == "10.9.0.66"]
     assert len(incidents) == 1 and incidents[0]["severity"] == "high"
 

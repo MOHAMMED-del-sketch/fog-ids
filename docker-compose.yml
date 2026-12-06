@@ -109,7 +109,8 @@ services:
     profiles: ["zeek"]
     command: ["python", "zeek_collector.py", "/zeek/conn.log", "--url", "http://api:8000"]
     env_file: .env
-    volumes: ["${ZEEK_LOG_DIR:-./zeek-logs}:/zeek:ro"]
+    # /data: وين وصلت القراءة، حتى إعادة التشغيل ما ترسل نفس الاتصالات مرة ثانية
+    volumes: ["${ZEEK_LOG_DIR:-./zeek-logs}:/zeek:ro", "zeek-collector-state:/data"]
     depends_on: [api]
     restart: unless-stopped
 
@@ -120,13 +121,15 @@ services:
     profiles: ["suricata"]
     command: ["python", "suricata_collector.py", "/suricata/eve.json", "--url", "http://api:8000"]
     env_file: .env
-    volumes: ["${SURICATA_LOG_DIR:-./suricata-logs}:/suricata:ro"]
+    volumes: ["${SURICATA_LOG_DIR:-./suricata-logs}:/suricata:ro", "suricata-collector-state:/data"]
     depends_on: [api]
     restart: unless-stopped
 
 volumes:
   fog-data:
   pg-data:
+  zeek-collector-state:
+  suricata-collector-state:
   redis-data:
   caddy-data:
   ollama-models:

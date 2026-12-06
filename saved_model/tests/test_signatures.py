@@ -67,6 +67,16 @@ def test_low_severity_is_noise_not_evidence(fresh_store):
     assert client.post("/predict", json=conn).json()["severity"] == "none"
 
 
+def test_informational_rule_is_an_alert_but_not_evidence(fresh_store):
+    """"ET INFO Suspicious Domain (*.icu)" على الموبايل: إنذار واحد، بس اتصالاته الثانية ما تصير high."""
+    info = {**signatures.parse_eve(EVE_ALERT), "severity": 2, "src_ip": "10.42.0.229",
+            "signature": "ET INFO Suspicious Domain (*.icu) in TLS SNI", "ts": 3000.0}
+    assert client.post("/signatures/batch", json={"alerts": [info]}).json()["recorded"] == 1
+    conn = {**DNS_CONNECTION, "src_ip": "10.42.0.229", "dst_ip": "10.42.0.1", "ts": 3010.0}
+    assert client.post("/predict", json=conn).json()["severity"] == "none"
+    assert signatures.informational("ET POLICY Possible VPN") and not signatures.informational("ET EXPLOIT x")
+
+
 def test_bad_alerts_are_rejected():
     r = client.post("/signatures/batch", json={"alerts": [{"src_ip": "1.2.3.4", "signature": "x", "severity": 9}]})
     assert r.status_code == 422

@@ -16,22 +16,27 @@ import sys
 import time
 
 from signatures import parse_eve
-from zeek_collector import Sender, follow
+from zeek_collector import Offsets, Sender, follow, offsets_for
 
 
-def run(path, sender, batch_size=500, flush_seconds=2.0, once=False):
+def run(path, sender, batch_size=500, flush_seconds=2.0, once=False, offsets=None):
+    """offsets: يكمّل من وين وقف بعد إعادة التشغيل. eve.json ما يتدوّر كل ساعة، فبدونه كل إعادة تشغيل
+    ترسل كل إنذارات اليوم مرة ثانية."""
     batch, last, totals = [], time.time(), {"sent": 0, "recorded": 0}
-    for line in follow(path, once):
+    offsets = offsets or Offsets()
+    for line in follow(path, once, offsets=offsets):
         alert = parse_eve(line) if line is not None else None
         if alert:
             batch.append(alert)
         if batch and (len(batch) >= batch_size or time.time() - last >= flush_seconds):
             result = sender.send(batch)
+            offsets.save()
             totals["sent"] += len(batch)
             totals["recorded"] += result.get("recorded", 0)
             batch, last = [], time.time()
     if batch:
         result = sender.send(batch)
+        offsets.save()
         totals["sent"] += len(batch)
         totals["recorded"] += result.get("recorded", 0)
     return totals
@@ -49,7 +54,7 @@ def main(argv=None):
     if not args.key:
         sys.exit("give an analyst API key with --key or FOG_COLLECTOR_KEY")
     sender = Sender(args.url, args.key, args.cacert, path="/signatures/batch", field="alerts")
-    totals = run(args.eve_json, sender, args.batch, once=args.once)
+    totals = run(args.eve_json, sender, args.batch, once=args.once, offsets=offsets_for("suricata", args.once))
     print(f"done: {totals['sent']} Suricata alerts sent, {totals['recorded']} recorded", flush=True)
 
 

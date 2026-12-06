@@ -19,10 +19,31 @@ def states():
 
 @pytest.mark.parametrize("state", states(), ids=["memory", "redis"])
 def test_horizontal_scan(state):
-    mon, last = HostMonitor(state), None
-    for i in range(40):
-        last = mon.update("10.0.0.9", f"10.0.1.{i}", 23, 100.0 + i, False)
-    assert last["behavior"] == "horizontal_scan"
+    mon = HostMonitor(state)
+    hits = [h for h in (mon.update("10.0.0.9", f"10.0.1.{i}", 23, 100.0 + i, False) for i in range(40)) if h]
+    assert [h["behavior"] for h in hits] == ["horizontal_scan"]  # مرة وحدة، مو على كل اتصال بعد الحد
+    later = [mon.update("10.0.0.9", f"10.0.2.{i}", 23, 800.0 + i, False) for i in range(40)]
+    assert any(h and h["behavior"] == "horizontal_scan" for h in later)  # بعد 10 دقايق ينذر مرة ثانية
+
+
+@pytest.mark.parametrize("state", states(), ids=["memory", "redis"])
+def test_app_connection_racing_is_not_a_scan_or_cnc(state):
+    """TikTok: عشرات سيرفراته سوا (DNS)، وإعادة محاولات على اللي ما يرد. قبل: 2054 + 219 إنذار HIGH."""
+    mon = HostMonitor(state)
+    racing = [mon.update("10.42.0.229", f"34.1.{i // 250}.{i % 250}", 443, 100.0 + i * 0.5, i % 4 == 0, named=True)
+              for i in range(80)]
+    retries = [mon.update("10.42.0.229", "156.225.109.33", 443, 200.0 + i * 10, False, named=True, known=True)
+               for i in range(30)]
+    assert not any(racing) and not any(retries)
+
+
+@pytest.mark.parametrize("state", states(), ids=["memory", "redis"])
+def test_failed_retries_to_unknown_server_alert_once(state):
+    """بوت يعيد على سيرفر C&C مجهول: ينكشف، بس مرة وحدة بالـ 10 دقايق، مو على كل محاولة."""
+    mon = HostMonitor(state)
+    hits = [h for h in (mon.update("10.0.0.5", "203.0.113.7", 8443, 100.0 + i * 10, False, named=True)
+                        for i in range(50)) if h]
+    assert [h["behavior"] for h in hits] == ["persistent_failed_connections"]
 
 
 @pytest.mark.parametrize("state", states(), ids=["memory", "redis"])
@@ -109,6 +130,37 @@ def test_collector_reads_file_and_handles_rotation(tmp_path):
     assert totals["sent"] == 2 and len(sender.batches) == 2
     lines = list(zeek_collector.follow(str(path), once=True))
     assert len([x for x in lines if x]) == len(TSV.splitlines())
+
+
+def test_collector_resumes_where_it_stopped_after_restart(tmp_path):
+    """قبل: كل إعادة تشغيل للجامع ترسل سجل الساعة من أوله (1492 إنذار مكرر من 3969)."""
+    path = tmp_path / "conn.log"
+    path.write_text(TSV, encoding="utf-8")
+    state = str(tmp_path / "offsets-conn.json")
+
+    class FakeSender:
+        def __init__(self):
+            self.rows = []
+
+        def send(self, batch):
+            self.rows.extend(batch)
+            return {"alerts": 0, "results": []}
+
+    first = FakeSender()
+    zeek_collector.run(str(path), first, once=True, offsets=zeek_collector.Offsets(state))
+    assert len(first.rows) == 2
+    # Zeek يكمل يكتب بنفس الملف، والجامع يعيد تشغيله
+    with open(path, "a", encoding="utf-8") as f:
+        f.write("1700000002.3\tC3\t10.0.0.5\t50002\t1.1.1.1\t443\ttcp\tssl\t1.0\t500\t900\tSF\t-\t-\t0\tShAD\t5\t700\t6\t1200\t-\n")
+    second = FakeSender()
+    zeek_collector.run(str(path), second, once=True, offsets=zeek_collector.Offsets(state))
+    assert [r["dst_ip"] for r in second.rows] == ["1.1.1.1"]  # الجديد بس، ويا أسماء الأعمدة من أول الملف
+    # ملف جديد (تدوير، او Zeek بدّل المجلد): يبدي من أوله
+    path.unlink()
+    path.write_text(TSV, encoding="utf-8")
+    third = FakeSender()
+    zeek_collector.run(str(path), third, once=True, offsets=zeek_collector.Offsets(state))
+    assert len(third.rows) == 2
 
 
 def test_collector_exits_when_log_folder_is_replaced(tmp_path):
