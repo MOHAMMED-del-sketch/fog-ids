@@ -1,6 +1,15 @@
 "use strict";
 // كل البيانات من المهاجم (نص الإيميل، رسالة المحادثة، اسم المرسل)، فتنكتب بـ textContent فقط، ابداً innerHTML.
 let token = sessionStorage.getItem("fog_token") || "";
+// دخول شاشة العرض التلقائي: سكربت الإقلاع يفتح /soc#t=<token> بتوكن قصير (مو المفتاح، المفتاح ما يطلع من السيرفر).
+// ينخزن بذاكرة الجلسة وينمسح من الرابط فوراً حتى ما يبقى بتاريخ المتصفح.
+(function () {
+  const m = location.hash.match(/(?:^#|&)t=([^&]+)/);
+  if (m) {
+    try { token = decodeURIComponent(m[1]); sessionStorage.setItem("fog_token", token); } catch { /* ignore */ }
+    history.replaceState(null, "", location.pathname + location.search);
+  }
+})();
 let me = null;
 const $ = (id) => document.getElementById(id);
 const el = (tag, text, cls) => { const e = document.createElement(tag); if (text !== undefined) e.textContent = text; if (cls) e.className = cls; return e; };
