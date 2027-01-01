@@ -1,0 +1,37 @@
+:root{--bg:#0d1117;--panel:#161b22;--line:#30363d;--text:#e6edf3;--muted:#8b949e;--accent:#58a6ff;
+--high:#f85149;--medium:#d29922;--low:#3fb950;--none:#8b949e}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font:14px/1.5 system-ui,-apple-system,"Segoe UI",Tahoma,sans-serif}
+header{display:flex;flex-wrap:wrap;gap:12px;align-items:center;justify-content:space-between;padding:12px 20px;
+border-bottom:1px solid var(--line);background:var(--panel)}
+h1{font-size:18px;margin:0}
+main{padding:16px 20px;max-width:1400px;margin:auto}
+.tabs{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:14px}
+button{background:#21262d;color:var(--text);border:1px solid var(--line);border-radius:6px;padding:6px 12px;
+cursor:pointer;font:inherit}
+button:hover{border-color:var(--accent)}
+button.on{background:var(--accent);color:#0d1117;border-color:var(--accent)}
+button.ok{border-color:var(--low)} button.bad{border-color:var(--high)}
+input,select{background:var(--bg);color:var(--text);border:1px solid var(--line);border-radius:6px;padding:6px 8px;font:inherit}
+.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:10px;margin-bottom:14px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:12px}
+.card b{display:block;font-size:22px}
+.card span{color:var(--muted);font-size:12px}
+.card.pick{cursor:pointer} .card.pick:hover,.card.sel{border-color:var(--accent)} .card.risky b{color:var(--high)}
+td.domain{direction:ltr;text-align:end;word-break:break-all}
+table{width:100%;border-collapse:collapse;background:var(--panel);border:1px solid var(--line);border-radius:8px;overflow:hidden}
+th,td{padding:8px 10px;border-bottom:1px solid var(--line);text-align:start;vertical-align:top}
+th{color:var(--muted);font-weight:600;font-size:12px}
+tr.click{cursor:pointer} tr.click:hover td{background:#1c2129}
+.sev{display:inline-block;padding:1px 8px;border-radius:10px;font-size:12px;font-weight:600;color:#0d1117}
+.sev.high{background:var(--high)} .sev.medium{background:var(--medium)} .sev.low{background:var(--low)} .sev.none{background:var(--none)}
+.sev{white-space:nowrap} .sev.warn{background:transparent;color:var(--medium);border:1px solid var(--medium)}
+pre{white-space:pre-wrap;word-break:break-word;background:var(--bg);border:1px solid var(--line);border-radius:6px;
+padding:10px;max-height:320px;overflow:auto;direction:ltr;text-align:left;font-size:12px}
+.muted{color:var(--muted)} .err{color:var(--high)} .row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+#detail{margin-top:14px}
+.hidden{display:none}
+@media (max-width:700px){th:nth-child(n+5),td:nth-child(n+5){display:none}}
+/* بدل style="..." اللي يمنعه الـ CSP */
+.tools-link{font-size:13px;color:var(--accent);margin-inline-start:12px}
+.row.mb{margin-bottom:8px} .row.tight{gap:4px} .grow{flex:1}

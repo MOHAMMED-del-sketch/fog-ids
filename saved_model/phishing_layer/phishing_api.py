@@ -20,7 +20,7 @@ from management import router as management_router  # noqa: E402
 from security import require  # noqa: E402
 from threat_intel import ThreatIntel  # noqa: E402
 
-app = FastAPI(title="FOG IDS - Phishing Email Detector")
+app = FastAPI(title="FOG IDS - Phishing Email Detector", **security.docs_config())
 security.install(app)
 app.include_router(management_router)
 # موديلين: "en" و "ar" (من train_phishing_model.py)

@@ -16,8 +16,9 @@ The app lives in `saved_model/` (FastAPI, sync `def` endpoints, SQLAlchemy Core)
 
 ## 2. Shared state, caching & rate limiting
 - State that must be shared between workers (rate limits, host monitor, lockouts, one-time tokens) goes in Redis
-  (`FOG_REDIS_URL`), not module-level dicts. Known gaps: the bootstrap token and MFA lockout are still in process
-  memory, so keep `FOG_WORKERS=1` until they move to Redis.
+  (`FOG_REDIS_URL`), not module-level dicts. Failed logins and the MFA lockout use `security.FAILURES` (Redis, with an
+  in-memory fallback). Known gap: the bootstrap token is still in process memory, so keep `FOG_WORKERS=1` until it
+  moves to Redis.
 - Every public POST endpoint goes through the rate limiter in `security.install`.
 
 ## 3. Non-blocking execution & resilience

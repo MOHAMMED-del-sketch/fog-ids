@@ -64,14 +64,15 @@ def auth_token(data: TokenRequest, user=Depends(require("viewer", need_mfa=False
     secret = store.get_user(user["name"])["totp_secret"]
     mfa = False
     if secret:
-        if security.mfa_locked(user["name"]):
+        attempt = security.mfa_attempt(user["name"])
+        if attempt is None:
             raise HTTPException(429, "too many wrong codes - MFA locked for 15 minutes")
         if not fog_crypto.verify_totp(secret, data.code):
-            security.mfa_failed(user["name"])
-            if security.mfa_locked(user["name"]):
+            if attempt >= security.MFA_MAX_FAILURES:
                 notifier.notify("mfa_locked", f"MFA locked for '{user['name']}' after repeated wrong codes "
                                 "(someone may have their API key)", {"name": user["name"]}, user["name"])
             raise HTTPException(401, "wrong or missing authenticator code")
+        security.mfa_succeeded(user["name"])
         mfa = True
     token = fog_crypto.issue_token(user["name"], user["role"], mfa, store.security_epoch())
     return {"token": token, "expires_in": fog_crypto.TOKEN_TTL_SECONDS, "mfa": mfa}

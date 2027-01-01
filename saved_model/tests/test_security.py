@@ -266,3 +266,115 @@ def test_memory_limiter_window():
     assert [lim.allow("a"), lim.allow("a"), lim.allow("a"), lim.allow("b")] == [True, True, False, True]
     time.sleep(0.25)
     assert lim.allow("a")
+
+
+# ========== ضد التخمين ==========
+def kinds(store):
+    return [a["kind"] for a in store.list_alerts(source="api")]
+
+
+def test_login_attempts_are_limited_per_ip(secure, fresh_store):
+    """18 محاولة بمفاتيح مختلفة: خمسة 401 والباقي 429، وإنذار واحد مو 13."""
+    codes = [client.post("/auth/token", json={}, headers=h(f"fog_guess{i}")).status_code for i in range(18)]
+    assert codes == [401] * 5 + [429] * 13
+    assert kinds(fresh_store) == ["brute_force_auth"]
+    key = fresh_store.add_user("ali", "analyst")
+    assert client.post("/auth/token", json={}, headers=h(key)).status_code == 429  # حتى الصحيح ينتظر الدقيقة
+    assert client.get("/whoami", headers=h(key)).status_code == 200  # بس باقي الـ API ما يتأثر
+
+
+def test_successful_logins_are_not_counted(secure, fresh_store):
+    key = fresh_store.add_user("ali", "analyst")
+    assert {client.post("/auth/token", json={}, headers=h(key)).status_code for _ in range(12)} == {200}
+
+
+def test_mfa_lock_follows_the_user_not_the_ip(secure, fresh_store):
+    key = fresh_store.add_user("root", "admin")
+    secret = fog_crypto.new_totp_secret()
+    fresh_store.set_totp("root", secret)
+
+    def login(ip, code):
+        return TestClient(api.app, client=(ip, 1)).post("/auth/token", json={"code": code}, headers=h(key)).status_code
+
+    assert [login(f"10.0.0.{i}", "000000") for i in range(7)] == [401] * 5 + [429] * 2
+    assert login("10.0.0.99", fog_crypto.totp(secret)) == 429
+
+
+def test_correct_mfa_code_resets_the_counter(secure, fresh_store):
+    assert [security.mfa_attempt("root") for _ in range(4)] == [1, 2, 3, 4]
+    security.mfa_succeeded("root")
+    assert security.mfa_attempt("root") == 1
+
+
+def test_random_keys_do_not_escape_the_rate_limit(monkeypatch, secure, fresh_store):
+    """قبل: كل مفتاح وهمي جديد ياخذ عداد جديد، فاللي يبدّل المفتاح كل مرة ما ينحد ابداً."""
+    c = small_app(monkeypatch, 3)
+    codes = [c.post("/echo", json={}, headers=h(f"fog_random{i}")).status_code for i in range(6)]
+    assert codes == [401] * 3 + [429] * 3
+    good = h(fresh_store.add_user("vera", "viewer"))  # نفس الـ IP بمفتاح صحيح: عداده الخاص
+    assert c.post("/echo", json={}, headers=good).status_code == 200
+
+
+def test_key_guessing_raises_one_alert(secure, fresh_store):
+    for _ in range(15):  # شاشة توكنها منتهي تعيد نفس المفتاح: مو تخمين
+        client.get("/whoami", headers=h("fog_expired"))
+    assert kinds(fresh_store) == []
+    for i in range(15):
+        client.get("/whoami", headers=h(f"fog_guess{i}"))
+    assert kinds(fresh_store) == ["brute_force_keys"]
+
+
+def test_docs_are_off_in_production_and_probing_alerts(monkeypatch, secure, fresh_store):
+    monkeypatch.setattr(fog_crypto, "PRODUCTION", True)
+    monkeypatch.setattr(security, "RATE_LIMIT", 0)
+    app = FastAPI(**security.docs_config())
+    security.install(app)
+    c = TestClient(app)
+    assert {c.get(p).status_code for p in ("/docs", "/redoc", "/openapi.json")} == {404}
+    assert kinds(fresh_store) == ["recon_api_docs"]
+
+
+def test_hsts_on_https_even_when_rejected(monkeypatch):
+    c = small_app(monkeypatch, 1)
+    c.base_url = "https://testserver"
+    responses = [c.post("/echo", json={}) for _ in range(2)]
+    assert [r.status_code for r in responses] == [200, 429]
+    assert all("max-age=31536000" in r.headers["Strict-Transport-Security"] for r in responses)
+
+
+def test_failure_tracker_shared_in_redis_and_survives_restart():
+    import fakeredis
+    server = fakeredis.FakeServer()
+    a, b = (security.FailureTracker(fakeredis.FakeRedis(server=server)) for _ in range(2))
+    assert [t.reserve("mfa:x", 3, 60)[1] for t in (a, b, a)] == [1, 2, 3]
+    assert b.reserve("mfa:x", 3, 60)[0] is None
+    restarted = security.FailureTracker(fakeredis.FakeRedis(server=server))
+    assert restarted.reserve("mfa:x", 3, 60)[0] is None
+    assert 0 < fakeredis.FakeRedis(server=server).ttl("fog:fail:mfa:x") <= 61
+    restarted.clear("mfa:x")
+    assert a.reserve("mfa:x", 3, 60)[1] == 1
+
+
+def test_parallel_guesses_cannot_pass_the_limit():
+    from concurrent.futures import ThreadPoolExecutor
+    tracker = security.FailureTracker()
+    with ThreadPoolExecutor(20) as pool:
+        got = list(pool.map(lambda _: tracker.reserve("mfa:x", 5, 60)[0], range(200)))
+    assert sum(a is not None for a in got) <= 5
+
+
+def test_redis_outage_keeps_limits_in_memory():
+    import fakeredis
+    server = fakeredis.FakeServer()
+    tracker = security.FailureTracker(fakeredis.FakeRedis(server=server))
+    limiter = security.RedisLimiter(fakeredis.FakeRedis(server=server), 2)
+    server.connected = False
+    assert [tracker.reserve("mfa:x", 2, 60)[0] is not None for _ in range(3)] == [True, True, False]
+    assert [limiter.allow("ip") for _ in range(3)] == [True, True, False]
+
+
+def test_failure_window_expires():
+    tracker = security.FailureTracker()
+    assert tracker.reserve("k", 1, 0.2)[0] and tracker.reserve("k", 1, 0.2)[0] is None
+    time.sleep(0.25)
+    assert tracker.reserve("k", 1, 0.2)[0]

@@ -156,9 +156,15 @@ def test_strict_csp_and_external_scripts():
     csp = r.headers["Content-Security-Policy"]
     script_src = next(p for p in csp.split(";") if p.strip().startswith("script-src"))
     assert script_src.strip() == "script-src 'self'" and "object-src 'none'" in csp
+    assert "unsafe-inline" not in csp
+    for name in ("index.js", "soc.js"):  # CSP يمنعه بصمت: العنصر يطلع بدون لون
+        assert 'style="' not in client.get(f"/static/{name}").text
     for page in ("/soc", "/ui"):
         html = client.get(page).text
         assert "<script>" not in html and 'src="/static/' in html
+        assert "<style" not in html and "style=" not in html
+        css = html.split('rel="stylesheet" href="/static/')[1].split('"')[0]
+        assert client.get(f"/static/{css}").headers["content-type"].startswith("text/css")
     assert client.get("/static/soc.js").status_code == 200
     assert "localStorage.setItem(\"fog-api-key\"" not in client.get("/static/index.js").text
 

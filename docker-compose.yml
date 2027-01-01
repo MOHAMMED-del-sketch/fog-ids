@@ -4,7 +4,7 @@
 #   3) docker compose exec -u root api python manage.py create-user admin admin
 #      docker compose exec -u root api python manage.py enroll-mfa admin
 #      (-u root: FOG_ENV=production يخلي أوامر manage.py اللي تتجاوز الدخول تحتاج root)
-# كل شي يمر عبر Caddy (HTTPS): https://<FOG_DOMAIN>/soc · /ui · /docs   وكشف التصيد: /phishing/...
+# كل شي يمر عبر Caddy (HTTPS): https://<FOG_DOMAIN>/soc · /ui   (/docs مطفي بالإنتاج)   وكشف التصيد: /phishing/...
 # الخدمات الداخلية (API، Postgres، Redis، Ollama) ما مفتوحة برة الشبكة الداخلية.
 x-fog: &fog
   build: .
@@ -41,7 +41,7 @@ services:
       <<: *fog-env
       # عدد العمليات: الموديلات CPU-bound، فكل عملية تاخذ نواة، وكل وحدة تفتح لحد pool+overflow اتصال بـ Postgres
       # (الافتراضي 10+10)، فالعمليات × 20 لازم يبقى اقل من max_connections (100).
-      # الافتراضي 1: توكن التأسيس وقفل محاولات MFA بعدهم بذاكرة العملية، فمع اكثر من عملية ما يتشاركون
+      # الافتراضي 1: توكن التأسيس بعده بذاكرة العملية، فمع اكثر من عملية ما يتشارك
       FOG_WORKERS: ${FOG_WORKERS:-1}
       FOG_HEALTH_PATH: /health   # يفحص Postgres و Redis، مو بس إن العملية عايشة
 

@@ -106,7 +106,7 @@ if ENFORCEMENT_MODE not in ("strict", "monitor"):
 REVIEW_LOG = os.getenv("FOG_REVIEW_LOG", os.path.join(HERE, "network_data", "gray_zone.jsonl"))
 REVIEW_LOCK = threading.Lock()
 
-app = FastAPI(title="FOG IDS - Network Attack Detector")
+app = FastAPI(title="FOG IDS - Network Attack Detector", **security.docs_config())
 # CORS: نقبل بس الطلبات من نفس الجهاز (localhost). لو نشرت المشروع، حدد المواقع المسموحة:
 #   set ALLOWED_ORIGINS=https://my-site.com,https://other.com
 ALLOWED_ORIGINS = [o.strip() for o in os.getenv("ALLOWED_ORIGINS", "").split(",") if o.strip()]

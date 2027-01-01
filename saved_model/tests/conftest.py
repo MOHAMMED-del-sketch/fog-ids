@@ -47,7 +47,7 @@ def fresh_store(tmp_path):
     store = storage.Store("sqlite:///" + str(tmp_path / "fog.db").replace("\\", "/"),
                           alert_log=str(tmp_path / "alerts.jsonl"), audit_log_path=str(tmp_path / "audit.jsonl"))
     storage.set_store(store)
-    security._mfa_failures.clear()
+    security.FAILURES.memory.clear()
     yield store
     security.flush_audit()
     storage.set_store(None)

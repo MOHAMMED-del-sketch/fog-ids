@@ -15,7 +15,7 @@
 | كل شي مع المحادثة (Ollama + API + الواجهة) | `saved_model\start_all_ollama.bat` |
 | الـ API + الواجهة بدون Ollama | `saved_model\start_all.bat` |
 | الواجهة (Dark Mode) | شغّل `saved_model\run_api.bat` وافتح `http://127.0.0.1:8000/ui` |
-| تجربة الـ API | `http://127.0.0.1:8000/docs` |
+| خريطة الـ API (للتطوير بس، مطفية ويا `FOG_ENV=production`) | `http://127.0.0.1:8000/openapi.json` |
 | فحص الصحة (القاعدة + Redis، بدون دخول) | `http://127.0.0.1:8000/health` (200 او 503) |
 | اختبار Red Team للـ Guard | `saved_model\test.bat` او `saved_model\run_redteam.bat` |
 | تشغيل بـ HTTPS | `python manage.py make-cert` ثم `set FOG_SSL_CERT=certs\cert.pem` و `set FOG_SSL_KEY=certs\key.pem` و `python run_server.py` |
@@ -168,7 +168,8 @@
 | admin وحيد ما يقدر يوافق | `FOG_SINGLE_ADMIN_MODE=1`: موافقته على اقتراحه تتأجل **24 ساعة** مع تنبيه فوري، ويقدر يلغيها (`/labels/{id}/cancel`) |
 | ماكو تنبيهات | **Webhook** (Slack / Teams / Telegram) و**SMTP** لـ: زر الطوارئ، override، admin جديد، قفل MFA، تلاعب بالتدقيق، انحراف الموديل، أوامر `manage.py`. وكلها تنكتب بسلسلة التدقيق |
 | توكن التأسيس بالـ logs | ينكتب بملف صلاحياته 0600 (`FOG_BOOTSTRAP_FILE`) وينمسح بعد الاستخدام او 15 دقيقة |
-| CSP يسمح بـ inline scripts | `script-src 'self'` بس، والسكربتات بملفات `ui/*.js`. والواجهة القديمة بطّلت تحفظ مفتاح API بـ localStorage (صارت توكن 15 دقيقة مثل `/soc`)، والواجهتين مربوطات بنفس الجلسة |
+| تخمين مفاتيح و MFA | 5 محاولات فاشلة بالدقيقة لكل IP على `/auth/*`، وقفل MFA 15 دقيقة لكل مستخدم، والاثنين بـ Redis. المفاتيح الوهمية تنحسب على الـ IP، فتبديل المفتاح ما يفلت من الحد. إنذارات `brute_force_auth` و `brute_force_keys` و `recon_api_docs` بـ `/soc` (المصدر: هجوم على الـ API) |
+| CSP يسمح بـ inline scripts و styles | `script-src 'self'` و `style-src 'self'` بدون `unsafe-inline`، والسكربتات والستايل بملفات `ui/*.js` و `ui/*.css`. والواجهة القديمة بطّلت تحفظ مفتاح API بـ localStorage (صارت توكن 15 دقيقة مثل `/soc`)، والواجهتين مربوطات بنفس الجلسة |
 
 ### الكشف والتشغيل
 - **خط الأساس:** فلتر سلامة يشيل الأغرب 2% قبل التعلّم. والاختبار كشف **عيب حقيقي**: IsolationForest ما يشوف قيمة جديدة على ميزة كانت ثابتة وقت التعلّم (شبكة كلها UDP ما تحس بـ TCP جديد). انضاف **فحص الجديد كلياً**. القياس على IoT-23 كشف إن الفلتر رفع الإنذار الكاذب (لأن الحد انحسب على البيانات المفلترة)،
