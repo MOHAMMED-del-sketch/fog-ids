@@ -41,7 +41,7 @@ $("login").onclick = async () => {
   } catch (e) { say(e.message, true); }
 };
 $("logout").onclick = () => logout("طلعت");
-function logout(text) { token = ""; me = null; sessionStorage.removeItem("fog_token");
+function logout(text) { token = ""; me = null; AskPanel.hide(); sessionStorage.removeItem("fog_token");
   $("app").classList.add("hidden"); $("logout").classList.add("hidden"); $("who").textContent = ""; say(text); }
 
 async function start() {
@@ -59,14 +59,18 @@ document.querySelectorAll("[data-tab]").forEach(b => b.onclick = () => {
   ["incidents","sites","labels","baseline","audit"].forEach(t => $("tab-" + t).classList.toggle("hidden", t !== tab));
   ({ incidents: loadIncidents, sites: loadSites, labels: loadLabels, baseline: loadBaseline, audit: loadAudit })[tab]();
 });
-// شاشة عرض تبقى مفتوحة: كل ثانيتين نسأل /changes (رقمين بس)، ونعيد التحميل بس لما يجي إنذار او موقع جديد.
+// شاشة عرض تبقى مفتوحة: كل ثانية نسأل /changes (رقمين بس)، ونعيد التحميل بس لما يجي إنذار او موقع جديد.
 // وكل 30 ثانية تحميل كامل (تغيير حالة حادثة من شاشة ثانية). ما نحدّث والمستخدم فاتح قائمة، حتى ما تنسد بيده
 let seen = null, lastFull = 0, busy = false;
 setInterval(async () => {
-  if (!me || document.hidden || busy || (document.activeElement && document.activeElement.tagName === "SELECT")) return;
+  if (!me || busy) return;
   busy = true;
   try {
-    const now = await api("/changes"), full = Date.now() - lastFull >= 30000;
+    const now = await api("/changes");
+    // السؤال الفوري اول، حتى والصفحة بتبويب ثاني (العدد يبين بعنوان التبويب). الـ viewer ما يقدر يجاوب فما ينسأل
+    if (me && me.role !== "viewer") await AskPanel.poll(now.alert);
+    if (document.hidden || (document.activeElement && document.activeElement.tagName === "SELECT")) return;
+    const full = Date.now() - lastFull >= 30000;
     const newAlert = !seen || now.alert !== seen.alert, newSite = !seen || now.site !== seen.site;
     seen = now;
     if (full) lastFull = Date.now();
@@ -74,7 +78,7 @@ setInterval(async () => {
     if (tab === "incidents" && (full || newAlert)) await loadIncidents();
     else if (tab === "sites" && (full || newSite || newAlert)) await loadSites();
   } catch (e) {} finally { busy = false; }
-}, 2000);
+}, 1000);
 $("refresh").onclick = loadIncidents; $("f-status").onchange = loadIncidents; $("f-source").onchange = loadIncidents;
 
 async function loadCards() {

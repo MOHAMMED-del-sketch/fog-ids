@@ -461,7 +461,7 @@ class Store:
             row = c.execute(select(alerts).where(alerts.c.id == alert_id)).first()
         return self._alert_dict(row) if row else None
 
-    def list_alerts(self, limit=100, source=None, min_severity=None, incident_id=None):
+    def list_alerts(self, limit=100, source=None, min_severity=None, incident_id=None, after_id=None):
         q = select(alerts).order_by(desc(alerts.c.id)).limit(limit)
         if source:
             q = q.where(alerts.c.source == source)
@@ -470,6 +470,8 @@ class Store:
                                                if r >= SEVERITY_RANK[min_severity]]))
         if incident_id:
             q = q.where(alerts.c.incident_id == incident_id)
+        if after_id is not None:
+            q = q.where(alerts.c.id > after_id)
         with self.engine.connect() as c:
             return [self._alert_dict(r) for r in c.execute(q).all()]
 
@@ -518,6 +520,11 @@ class Store:
             ok = c.execute(update(alerts).where(alerts.c.id == alert_id).values(
                 feedback=label, feedback_by=by)).rowcount > 0
         return self.get_alert(alert_id) if ok else None
+
+    def set_feedback_many(self, alert_ids, label, by):
+        with self.engine.begin() as c:
+            return c.execute(update(alerts).where(alerts.c.id.in_(alert_ids)).values(
+                feedback=label, feedback_by=by)).rowcount
 
     # ---------- طلبات الموافقة (أربع عيون) ----------
     def propose_label(self, kind, alert_id, payload, proposed_by, auto_check):

@@ -19,12 +19,12 @@ from signatures import parse_eve
 from zeek_collector import Offsets, Sender, follow, offsets_for
 
 
-def run(path, sender, batch_size=500, flush_seconds=2.0, once=False, offsets=None):
+def run(path, sender, batch_size=500, flush_seconds=1.0, once=False, offsets=None):
     """offsets: يكمّل من وين وقف بعد إعادة التشغيل. eve.json ما يتدوّر كل ساعة، فبدونه كل إعادة تشغيل
     ترسل كل إنذارات اليوم مرة ثانية."""
     batch, last, totals = [], time.time(), {"sent": 0, "recorded": 0}
     offsets = offsets or Offsets()
-    for line in follow(path, once, offsets=offsets):
+    for line in follow(path, once, poll=0.5, offsets=offsets):
         alert = parse_eve(line) if line is not None else None
         if alert:
             batch.append(alert)

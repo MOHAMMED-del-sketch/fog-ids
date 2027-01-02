@@ -33,6 +33,10 @@ class Feedback(BaseModel):
     label: Literal["true_positive", "false_positive"]
 
 
+class BatchFeedback(Feedback):
+    alert_ids: list[int] = Field(min_length=1, max_length=500)
+
+
 class Review(BaseModel):
     override: bool = False  # موافقة رغم إن الفحص الآلي رفض (تنسجل بالتدقيق)
 
@@ -174,10 +178,11 @@ def rotate_user_key(name: str, user=Depends(require("admin"))):
 # ========== الإنذارات والحوادث ==========
 @router.get("/alerts")
 def list_alerts(limit: int = 100, source: str | None = None, min_severity: str | None = None,
-                incident_id: int | None = None, user=Depends(require("viewer"))):
+                incident_id: int | None = None, after_id: int | None = None, user=Depends(require("viewer"))):
+    """after_id: بس الإنذارات اللي انكتبت بعد هذا الرقم (اللوحة تسأل عن الجديد فوراً)."""
     if min_severity and min_severity not in storage.SEVERITY_RANK:
         raise HTTPException(400, "min_severity must be none/low/medium/high")
-    return storage.get_store().list_alerts(min(limit, 1000), source, min_severity, incident_id)
+    return storage.get_store().list_alerts(min(limit, 1000), source, min_severity, incident_id, after_id)
 
 
 @router.get("/incidents")
@@ -212,17 +217,34 @@ def alert_feedback(alert_id: int, data: Feedback, user=Depends(require("analyst"
     alert = store.get_alert(alert_id)
     if alert is None:
         raise HTTPException(404, "alert not found")
-    detail = alert["detail"] or {}
-    if alert["source"] == "network" and data.label == "false_positive" and detail.get("connection"):
-        result = propose("network_false_positive", alert_id, {"connection": detail["connection"]}, user)
-    elif alert["source"] == "phishing" and detail.get("body") is not None:
-        result = propose("phishing_label", alert_id, {
-            "subject": detail.get("subject", ""), "body": detail["body"],
-            "label": "legit" if data.label == "false_positive" else "phishing"}, user)
-    else:
-        result = {"status": "recorded", "note": "this feedback does not change any training data"}
+    result = _propose_feedback(alert, data.label, user)
     store.set_feedback(alert_id, data.label, user["name"])
     return {"alert_id": alert_id, "feedback": data.label, **result}
+
+
+@router.post("/alerts/feedback/batch")
+def alert_feedback_batch(data: BatchFeedback, user=Depends(require("analyst"))):
+    """جواب واحد على إنذارات متشابهة (السؤال الفوري باللوحة). ينحفظ على الكل، بس عينة وحدة تروح للمراجعة:
+    مئات الاتصالات المتشابهة ما تغرق قائمة الموافقات ولا تاخذ وزن زايد بالتدريب."""
+    store = storage.get_store()
+    ids = sorted(set(data.alert_ids))
+    sample = store.get_alert(ids[-1])
+    if sample is None:
+        raise HTTPException(404, "alert not found")
+    result = _propose_feedback(sample, data.label, user)
+    return {"count": store.set_feedback_many(ids, data.label, user["name"]), "feedback": data.label, **result}
+
+
+def _propose_feedback(alert, label, user):
+    """يقترح عينة تدريب إذا الإنذار بيه بيانات تصلح، وإلا الجواب ينحفظ بس."""
+    alert_id, detail = alert["id"], alert["detail"] or {}
+    if alert["source"] == "network" and label == "false_positive" and detail.get("connection"):
+        return propose("network_false_positive", alert_id, {"connection": detail["connection"]}, user)
+    if alert["source"] == "phishing" and detail.get("body") is not None:
+        return propose("phishing_label", alert_id, {
+            "subject": detail.get("subject", ""), "body": detail["body"],
+            "label": "legit" if label == "false_positive" else "phishing"}, user)
+    return {"status": "recorded", "note": "this feedback does not change any training data"}
 
 
 # ========== المراجعة (الأربع عيون) ==========

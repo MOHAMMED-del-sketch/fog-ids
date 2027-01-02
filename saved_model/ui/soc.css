@@ -38,3 +38,6 @@ padding:10px;max-height:320px;overflow:auto;direction:ltr;text-align:left;font-s
 .explain{padding:6px 4px;max-width:900px;line-height:1.8} .explain p{margin:2px 0 10px} .explain ul{margin:2px 0 10px;padding-inline-start:20px}
 .explain summary{cursor:pointer;color:var(--muted)}
 .strength{font-weight:600} .strength.strong{color:var(--high)} .strength.medium{color:var(--medium)} .strength.weak{color:var(--muted)}
+#ask{position:fixed;bottom:16px;inset-inline-start:16px;z-index:10;width:min(460px,calc(100vw - 32px));max-height:80vh;overflow:auto;
+background:var(--panel);border:2px solid var(--high);border-radius:10px;padding:14px;box-shadow:0 8px 30px #000a;overflow-wrap:anywhere}
+#ask p{margin:6px 0} #ask .row{margin-top:8px} button:disabled{opacity:.5;cursor:default}
