@@ -429,3 +429,66 @@ def test_cascade_skips_arabic(monkeypatch):
 def test_openphish_lines():
     assert threat_intel._parse_line("https://secure-login-paypa1.example/a/b?x=1") == ("domain", "secure-login-paypa1.example")
     assert threat_intel._parse_line("https://sites.google.com/view/phish") == (None, None)  # استضافة مشتركة
+
+
+# ========== تحديث قوائم التهديدات التلقائي ==========
+FEED_BODIES = {
+    "feodo": b"# comment\n203.0.113.7\n",
+    "urlhaus": b"127.0.0.1 evil-malware.example\n",
+    "openphish": b"https://login-bank.example/x\n",
+}
+
+
+def fake_fetch(url):
+    for key, body in FEED_BODIES.items():
+        if key in url:
+            return body
+    raise AssertionError(url)
+
+
+def test_intel_update_writes_all_feeds(tmp_path):
+    results = threat_intel.update(str(tmp_path), fetch=fake_fetch)
+    assert results == {"feodo_ips.txt": 1, "urlhaus_domains.txt": 1, "openphish_domains.txt": 1}
+    intel = threat_intel.ThreatIntel(str(tmp_path))
+    assert intel.match_ip("203.0.113.7") == ["203.0.113.7"]
+    assert intel.match_domain("a.evil-malware.example") == "evil-malware.example"
+    assert intel.stats()["updated_at"] is not None
+    assert not list(tmp_path.glob("*.tmp"))
+
+
+def test_intel_one_failed_feed_keeps_old_list_and_others_update(tmp_path):
+    threat_intel.update(str(tmp_path), fetch=fake_fetch)
+    old = (tmp_path / "urlhaus_domains.txt").read_text(encoding="utf-8")
+
+    def flaky(url):
+        if "urlhaus" in url:
+            raise OSError("timed out")
+        if "openphish" in url:
+            return b"<html>not a feed</html>\n"  # بدون قيم صالحة: ما نمسح القائمة القديمة
+        return b"198.51.100.9\n"
+
+    results = threat_intel.update(str(tmp_path), fetch=flaky)
+    assert results["feodo_ips.txt"] == 1
+    assert results["urlhaus_domains.txt"].startswith("error")
+    assert results["openphish_domains.txt"].startswith("error")
+    assert (tmp_path / "urlhaus_domains.txt").read_text(encoding="utf-8") == old
+    assert "login-bank.example" in (tmp_path / "openphish_domains.txt").read_text(encoding="utf-8")
+    assert "198.51.100.9" in (tmp_path / "feodo_ips.txt").read_text(encoding="utf-8")
+
+
+def test_intel_refresh_only_when_due(tmp_path):
+    calls = []
+
+    def counting(url):
+        calls.append(url)
+        return fake_fetch(url)
+
+    assert threat_intel.refresh_if_due(0, str(tmp_path), fetch=counting) is None  # 0 = طافي
+    assert calls == []
+    assert threat_intel.refresh_if_due(24, str(tmp_path), fetch=counting) is not None  # ناقصة: تنزل فوراً
+    assert len(calls) == 3
+    assert threat_intel.refresh_if_due(24, str(tmp_path), fetch=counting) is None  # جديدة: ما تنزل
+    assert len(calls) == 3
+    later = threat_intel.last_update(str(tmp_path)) + 25 * 3600
+    assert threat_intel.refresh_if_due(24, str(tmp_path), now=later, fetch=counting) is not None
+    assert len(calls) == 6

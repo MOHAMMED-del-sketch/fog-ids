@@ -133,6 +133,43 @@ def test_purge_redacts_old_content(fresh_store):
     assert "old secret" not in details and details[None]["redacted"] and details[None]["probability"] == 0.9
 
 
+def count_decrypts(monkeypatch):
+    import fog_crypto
+    calls = []
+    real = fog_crypto.decrypt
+    monkeypatch.setattr(fog_crypto, "decrypt", lambda blob: calls.append(1) or real(blob))
+    return calls
+
+
+def test_purge_does_not_rescan_redacted_alerts(fresh_store, monkeypatch):
+    old = time.time() - 100 * 86400
+    for i in range(3):
+        fresh_store.record_alert("phishing", "phishing", "high", "a@b.c", {"body": f"old {i}"}, ts=old)
+    assert fresh_store.purge(retention_days=90)["alerts_redacted"] == 3
+    calls = count_decrypts(monkeypatch)
+    assert fresh_store.purge(retention_days=90)["alerts_redacted"] == 0
+    assert calls == []  # المرة الثانية ما تفك تشفير الإنذارات اللي انفحصت
+
+
+def test_purge_catches_late_old_alert_and_aging_alerts(fresh_store):
+    now = time.time()
+    fresh_store.record_alert("phishing", "phishing", "high", "a@b.c", {"body": "aging"}, ts=now - 80 * 86400)
+    assert fresh_store.purge(retention_days=90, now=now)["alerts_redacted"] == 0
+    # إنذار قديم ينكتب بعد التنظيف (إعادة إرسال سجلات قديمة): لازم ينمسح رغم إن وقته قبل العلامة
+    fresh_store.record_alert("phishing", "phishing", "high", "a@b.c", {"body": "late"}, ts=now - 200 * 86400)
+    # بعد 20 يوم: الإنذار اللي كان عمره 80 يوم صار 100، وينمسح هو والمتأخر
+    assert fresh_store.purge(retention_days=90, now=now + 20 * 86400)["alerts_redacted"] == 2
+    assert all("body" not in a["detail"] for a in fresh_store.list_alerts())
+
+
+def test_purge_works_in_batches(fresh_store, monkeypatch):
+    monkeypatch.setattr(type(fresh_store), "PURGE_BATCH", 2)
+    old = time.time() - 100 * 86400
+    for i in range(5):
+        fresh_store.record_alert("phishing", "phishing", "high", "a@b.c", {"body": f"old {i}"}, ts=old)
+    assert fresh_store.purge(retention_days=90)["alerts_redacted"] == 5
+
+
 # ========== أربع عيون ==========
 def flagged_alert(store, conn=None):
     return store.record_alert("network", "ddos", "medium", "10.0.0.5", {"connection": conn or dict(DNS_CONNECTION)})

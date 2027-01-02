@@ -8,6 +8,7 @@
 الملفات: threat_intel/*.txt، سطر لكل عنوان IP او دومين (# للتعليقات). تقدر تضيف قوائمك الخاصة بنفس الشكل.
 التحديث من مصادر مجانية بدون مفتاح (abuse.ch):
   python threat_intel.py update
+والـ API يحدّثها لحاله كل FOG_INTEL_REFRESH_HOURS ساعة (الافتراضي 24، و 0 يطفيه).
 """
 import glob
 import ipaddress
@@ -15,6 +16,7 @@ import os
 import re
 import sys
 import threading
+import time
 import urllib.parse
 import urllib.request
 
@@ -98,27 +100,66 @@ class ThreatIntel:
         return None
 
     def stats(self):
-        return {"ips": len(self.ips), "domains": len(self.domains), "files": [os.path.basename(p) for p in self._files()]}
+        return {"ips": len(self.ips), "domains": len(self.domains), "files": [os.path.basename(p) for p in self._files()],
+                "updated_at": last_update(self.folder)}
 
 
-def update():
-    os.makedirs(FOLDER, exist_ok=True)
+def _fetch(url):
+    req = urllib.request.Request(url, headers={"User-Agent": "fog-ids-threat-intel/1.0"})
+    with urllib.request.urlopen(req, timeout=60) as r:  # nosec B310 - روابط https ثابتة بالكود (FEEDS)
+        return r.read(MAX_FEED_BYTES + 1)
+
+
+def update(folder=None, fetch=_fetch):
+    """ينزّل كل قائمة ويرجع {الملف: عدد القيم، او "error: ..."}.
+    فشل قائمة وحدة ما يوقف الباقي، والقائمة القديمة تبقى زي ما هي (ماكو ملف نصه فارغ)."""
+    folder = folder or FOLDER
+    os.makedirs(folder, exist_ok=True)
+    results = {}
     for name, url in FEEDS.items():
-        req = urllib.request.Request(url, headers={"User-Agent": "fog-ids-threat-intel/1.0"})
-        with urllib.request.urlopen(req, timeout=60) as r:  # nosec B310 - روابط https ثابتة بالكود (FEEDS)
-            raw = r.read(MAX_FEED_BYTES + 1)
-        if len(raw) > MAX_FEED_BYTES:
-            print(f"{name}: feed larger than {MAX_FEED_BYTES} bytes, skipped")
-            continue
-        # نخزن بس القيم الصالحة (IP او دومين)، حتى لو الملف المحمل فيه شي غريب
-        values = [v for _, v in map(_parse_line, raw.decode("utf-8", errors="replace").splitlines()) if v]
-        with open(os.path.join(FOLDER, name), "w", encoding="utf-8") as f:
-            f.write(f"# source: {url}\n" + "\n".join(sorted(set(values))) + "\n")
-        print(f"{name}: {len(set(values))} entries")
+        try:
+            raw = fetch(url)
+            if len(raw) > MAX_FEED_BYTES:
+                raise ValueError(f"feed larger than {MAX_FEED_BYTES} bytes")
+            # نخزن بس القيم الصالحة (IP او دومين)، حتى لو الملف المحمل فيه شي غريب
+            values = sorted({v for _, v in map(_parse_line, raw.decode("utf-8", errors="replace").splitlines()) if v})
+            if not values:
+                raise ValueError("feed returned no valid entries")
+            # نكتب بملف مؤقت وبعدين نبدّله مرة وحدة، حتى الـ API ما يقرا ملف نصه مكتوب
+            path = os.path.join(folder, name)
+            tmp = path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                f.write(f"# source: {url}\n" + "\n".join(values) + "\n")
+            os.replace(tmp, path)
+            results[name] = len(values)
+        except Exception as error:  # الشبكة، الصلاحيات، او محتوى غلط: نسجّل ونكمل
+            results[name] = f"error: {error}"
+    return results
+
+
+def last_update(folder=None):
+    """وقت أقدم قائمة تنزّلت (None اذا وحدة منها ناقصة): نعرف منه اذا صار وقت التحديث."""
+    folder = folder or FOLDER
+    paths = [os.path.join(folder, name) for name in FEEDS]
+    if not all(os.path.exists(p) for p in paths):
+        return None
+    return min(os.path.getmtime(p) for p in paths)
+
+
+def refresh_if_due(hours, folder=None, now=None, fetch=_fetch):
+    """يحدّث القوائم اذا صار لها اكثر من `hours` ساعة (0 = التحديث التلقائي طافي). يرجع النتيجة او None."""
+    if hours <= 0:
+        return None
+    oldest = last_update(folder)
+    now = time.time() if now is None else now
+    if oldest is not None and now - oldest < hours * 3600:
+        return None
+    return update(folder, fetch)
 
 
 if __name__ == "__main__":
     if sys.argv[1:] == ["update"]:
-        update()
+        for feed, result in update().items():
+            print(f"{feed}: {result}")
     else:
         print(ThreatIntel().stats())

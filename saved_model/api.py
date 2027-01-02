@@ -30,6 +30,7 @@ import waf
 from management import router as management_router
 from mlops import METRICS
 from security import require
+import threat_intel
 from threat_intel import ThreatIntel
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -78,6 +79,7 @@ BASELINE = {"model": network_baseline.load(), "learning": os.getenv("FOG_LEARNIN
 BASELINE_LOCK = threading.Lock()
 WINDOW_DAYS = float(os.getenv("FOG_BASELINE_WINDOW_DAYS", "7"))  # نافذة متحركة: آخر 7 ايام بس
 REFIT_HOURS = float(os.getenv("FOG_BASELINE_REFIT_HOURS", "24"))  # 0 = التحديث يدوي فقط
+INTEL_REFRESH_HOURS = float(os.getenv("FOG_INTEL_REFRESH_HOURS", "24"))  # قوائم التهديدات؛ 0 = يدوي فقط
 FEEDBACK_SHARE = 0.10  # عينات المحللين ما تتجاوز 10% من بيانات خط الأساس، حتى لو انوافق عليها
 INTEL = ThreatIntel()
 monitor = make_monitor()
@@ -599,6 +601,23 @@ def _maintenance():
                 print(f"baseline auto-refit: {BASELINE['last_fit_note']}", flush=True)
         except Exception as error:
             print(f"WARNING: maintenance failed: {error}", flush=True)
+        _refresh_threat_intel()
+
+
+def _refresh_threat_intel():
+    """قوائم التهديدات (abuse.ch, OpenPhish) تتغير كل يوم: بدون تحديث تصير قديمة وما تكشف السيرفرات الجديدة."""
+    try:
+        results = threat_intel.refresh_if_due(INTEL_REFRESH_HOURS)
+    except Exception as error:
+        print(f"WARNING: threat-intel refresh failed: {error}", flush=True)
+        return
+    if results is None:
+        return
+    failed = {k: v for k, v in results.items() if not isinstance(v, int)}
+    print(f"threat-intel refresh: {results}", flush=True)
+    if failed:
+        notifier.notify("threat_intel_stale", "threat-intel feeds could not be updated; detection uses the old lists "
+                        f"(check internet access and write permission on the threat_intel folder): {failed}", failed)
 
 
 threading.Thread(target=_maintenance, daemon=True, name="fog-maintenance").start()

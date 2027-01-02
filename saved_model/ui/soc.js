@@ -131,6 +131,23 @@ async function loadIncidents() {
   }
 }
 
+// الشرح العربي (explain.js) فوق، والـ JSON الأصلي مطوي تحته للي يريد يتأكد
+function explainBox(a) {
+  const x = explainAlert(a), box = el("div", undefined, "explain hidden");
+  box.append(el("b", "شنو صار؟"), el("p", x.what));
+  const strength = el("p", "قوة الدليل: ");
+  strength.append(el("span", x.strengthText, "strength " + x.strength)); box.append(strength);
+  for (const [title, items] of [["ليش النظام اعتبره هجوم؟", x.why], ["شنو ممكن يخليه إنذار كاذب؟", x.doubt],
+    ["شلون تتأكد؟", x.check], ["معلومات إضافية", x.facts]]) {
+    if (!items.length) continue;
+    const ul = el("ul"); for (const t of items) ul.append(el("li", t));
+    box.append(el("b", title), ul);
+  }
+  const raw = el("details"); raw.append(el("summary", "البيانات الخام (JSON)"), el("pre", JSON.stringify(a.detail, null, 2)));
+  box.append(raw);
+  return box;
+}
+
 async function showIncident(inc) {
   const box = $("detail"); box.replaceChildren(el("h3", `حادثة #${inc.id} · ${inc.entity}`));
   const actions = el("div", undefined, "row");
@@ -155,14 +172,14 @@ async function showIncident(inc) {
         showIncident(inc); } catch (e) { say(e.message, true); } };
       row.append(b);
     }
-    const show = el("button", "التفاصيل"); const pre = el("pre", JSON.stringify(a.detail, null, 2), "hidden");
-    show.onclick = () => pre.classList.toggle("hidden");
+    const show = el("button", "التفاصيل"); const why = explainBox({ entity: inc.entity, ...a });
+    show.onclick = () => why.classList.toggle("hidden");
     row.append(show); btns.append(row);
     tr.append(el("td", a.id), el("td", time(a.ts)), s, kindCell(a.kind, a.source),
       el("td", a.domain || (a.detail && a.detail.dst_ip) || "—", "domain"),
       el("td", a.feedback ? `${a.feedback} (${a.feedback_by})` : "—"), btns);
     tbody.append(tr);
-    const tr2 = el("tr"); const td2 = el("td"); td2.colSpan = 7; td2.append(pre); tr2.append(td2); tbody.append(tr2);
+    const tr2 = el("tr"); const td2 = el("td"); td2.colSpan = 7; td2.append(why); tr2.append(td2); tbody.append(tr2);
   }
   box.append(table);
 }

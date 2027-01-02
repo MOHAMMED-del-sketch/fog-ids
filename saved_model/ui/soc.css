@@ -35,3 +35,6 @@ padding:10px;max-height:320px;overflow:auto;direction:ltr;text-align:left;font-s
 /* بدل style="..." اللي يمنعه الـ CSP */
 .tools-link{font-size:13px;color:var(--accent);margin-inline-start:12px}
 .row.mb{margin-bottom:8px} .row.tight{gap:4px} .grow{flex:1}
+.explain{padding:6px 4px;max-width:900px;line-height:1.8} .explain p{margin:2px 0 10px} .explain ul{margin:2px 0 10px;padding-inline-start:20px}
+.explain summary{cursor:pointer;color:var(--muted)}
+.strength{font-weight:600} .strength.strong{color:var(--high)} .strength.medium{color:var(--medium)} .strength.weak{color:var(--muted)}

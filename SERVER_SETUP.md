@@ -134,6 +134,17 @@ sudo systemctl restart suricata
 ```
 الأمر الثالث (`-T`) يفحص الإعداد، ولازم يطلع بدون أخطاء. السجل ينكتب بـ `/var/log/suricata/eve.json`.
 
+**تحديث القواعد كل يوم تلقائياً** (بدونه القواعد تبقى على يوم التنصيب وما تكشف الهجمات الجديدة):
+```bash
+sudo tee /etc/cron.daily/fog-suricata-update >/dev/null <<'EOF'
+#!/bin/sh
+# يحدّث قواعد Emerging Threats ويعيد تحميلها بدون ما يوقف الالتقاط؛ اذا فشلت إعادة التحميل يعيد التشغيل
+suricata-update -q && { suricatasc -c reload-rules >/dev/null 2>&1 || systemctl restart suricata; }
+EOF
+sudo chmod 755 /etc/cron.daily/fog-suricata-update
+sudo /etc/cron.daily/fog-suricata-update && echo "rules updated"
+```
+
 ## 7. Docker والمشروع
 ```bash
 curl -fsSL https://get.docker.com | sudo sh
@@ -165,6 +176,14 @@ docker compose up -d --build
 docker compose ps
 ```
 كل الخدمات لازم تكون `running` او `healthy`.
+
+خلّي الـ API يكدر يحدّث قوائم التهديدات بنفسه كل يوم (`FOG_INTEL_REFRESH_HOURS`). الحاوية تشتغل بمستخدم uid 10001،
+فنعطيه صلاحية كتابة على المجلد بدون ما نغيّر صاحبه، وننزّل القوائم أول مرة:
+```bash
+sudo setfacl -m u:10001:rwx saved_model/threat_intel
+docker compose exec api python threat_intel.py update
+```
+لازم يطبع عدد لكل قائمة (مو `error`). بعدها `docker compose logs api | grep threat-intel` يبين كل تحديث.
 
 أنشئ حساب الإدارة وفعّل MFA (امسح الـ QR بتطبيق Google Authenticator او Microsoft Authenticator):
 ```bash

@@ -22,7 +22,7 @@ import threading
 import time
 
 from sqlalchemy import (Boolean, Column, Float, Integer, MetaData, String, Table, Text, case, create_engine, delete,
-                        desc, func, insert, inspect, select, text, update)
+                        desc, func, insert, inspect, or_, select, text, update)
 from sqlalchemy.pool import StaticPool
 
 import fog_crypto
@@ -670,17 +670,9 @@ class Store:
         """بعد مدة الاحتفاظ: نمسح المحتوى الحساس من الإنذارات (نخلي النوع والخطورة والجهاز للإحصاء)،
         ونحذف بلاغات التصيد وطلبات الموافقة المنتهية. سجل التدقيق ما ينمسح (إضافة فقط)."""
         cutoff = (now or time.time()) - retention_days * 86400
-        redacted = 0
+        redacted = self._redact_old_alerts(cutoff)
         with self.engine.begin() as c:
-            for row in c.execute(select(alerts.c.id, alerts.c.detail).where(alerts.c.ts < cutoff)).all():
-                detail = json.loads(fog_crypto.decrypt(row.detail)) if row.detail else {}
-                if isinstance(detail, dict) and any(k in detail for k in SENSITIVE_DETAIL):
-                    clean = {k: v for k, v in detail.items() if k not in SENSITIVE_DETAIL}
-                    clean["redacted"] = True
-                    c.execute(update(alerts).where(alerts.c.id == row.id).values(
-                        detail=fog_crypto.encrypt(json.dumps(clean, ensure_ascii=False, default=str))))
-                    redacted += 1
-            reports = c.execute(delete(phishing_reports).where(phishing_reports.c.ts < cutoff)).rowcount
+            reports =c.execute(delete(phishing_reports).where(phishing_reports.c.ts < cutoff)).rowcount
             labels = c.execute(delete(pending_labels).where(pending_labels.c.ts < cutoff,
                                                             pending_labels.c.status != "pending")).rowcount
             sites = c.execute(delete(site_visits).where(site_visits.c.ts < cutoff)).rowcount  # سجل تصفح = بيانات شخصية
@@ -689,6 +681,40 @@ class Store:
             names = c.execute(delete(ip_names).where(ip_names.c.ts < (now or time.time()) - IP_NAMES_DAYS * 86400)).rowcount
         return {"alerts_redacted": redacted, "reports_deleted": reports, "labels_deleted": labels,
                 "site_visits_deleted": sites, "ip_names_deleted": names}
+
+    PURGE_BATCH = 500
+
+    def _redact_old_alerts(self, cutoff):
+        """يمسح المحتوى الحساس من الإنذارات الأقدم من cutoff، بس اللي ما انفحصت بالمرة اللي فاتت:
+        - ts >= علامة الوقت السابقة: كانت جديدة وقتها، وهسه صارت قديمة
+        - id > علامة الرقم السابقة: انكتبت بعد آخر تنظيف (حتى لو وقتها قديم، مثل إعادة إرسال سجلات)
+        الباقي انفحص قبل، فما نرجع نفك تشفيره. دفعات صغيرة، كل دفعة بمعاملة لحالها حتى ما نمسك أقفال طويلة.
+        العلامات تتحدث بس بعد ما يخلص الكل، فلو انقطع بالنص يعيد من نفس المكان (المسح يتكرر بأمان)."""
+        mark_ts = float(self.get_setting("purge_alerts_ts", "0"))
+        mark_id = int(self.get_setting("purge_alerts_id", "0"))
+        with self.engine.connect() as c:
+            top_id = c.execute(select(func.max(alerts.c.id))).scalar() or 0
+        pending = (alerts.c.ts < cutoff, alerts.c.detail.is_not(None),
+                   or_(alerts.c.ts >= mark_ts, alerts.c.id > mark_id))
+        redacted, last_id = 0, 0
+        while True:
+            with self.engine.begin() as c:
+                rows = c.execute(select(alerts.c.id, alerts.c.detail).where(*pending, alerts.c.id > last_id)
+                                 .order_by(alerts.c.id).limit(self.PURGE_BATCH)).all()
+                for row in rows:
+                    detail = json.loads(fog_crypto.decrypt(row.detail))
+                    if isinstance(detail, dict) and any(k in detail for k in SENSITIVE_DETAIL):
+                        clean = {k: v for k, v in detail.items() if k not in SENSITIVE_DETAIL}
+                        clean["redacted"] = True
+                        c.execute(update(alerts).where(alerts.c.id == row.id).values(
+                            detail=fog_crypto.encrypt(json.dumps(clean, ensure_ascii=False, default=str))))
+                        redacted += 1
+            if len(rows) < self.PURGE_BATCH:
+                break
+            last_id = rows[-1].id
+        self.set_setting("purge_alerts_ts", cutoff)
+        self.set_setting("purge_alerts_id", top_id)
+        return redacted
 
 
 _store = None
