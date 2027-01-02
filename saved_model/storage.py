@@ -150,6 +150,19 @@ pending_labels = Table(
     Column("reviewed_ts", Float),
     Column("apply_after", Float),  # وضع admin الوحيد: الموافقة تتطبق بعد قفل زمني (24 ساعة) إذا ما انلغت
 )
+# إسكات قاعدة Suricata لجهاز واحد بعد ما الأدمن يكول "إنذار كاذب". السطر ما ينحذف: يبقى منو سكّت ومنو لغى
+signature_mutes = Table(
+    "signature_mutes", metadata,
+    Column("id", Integer, primary_key=True),
+    Column("entity", String(200), nullable=False, index=True),
+    Column("signature", String(300), nullable=False),
+    Column("created_by", String(100), nullable=False),
+    Column("created_ts", Float, nullable=False),
+    Column("expires_ts", Float, nullable=False, index=True),
+    Column("hits", Integer, nullable=False, default=0),  # كم إنذار انسكت: رقم كبير مفاجئ يستاهل نظرة
+    Column("last_hit_ts", Float),
+    Column("cancelled_by", String(100)),
+)
 
 
 def hash_key(key):
@@ -525,6 +538,51 @@ class Store:
         with self.engine.begin() as c:
             return c.execute(update(alerts).where(alerts.c.id.in_(alert_ids)).values(
                 feedback=label, feedback_by=by)).rowcount
+
+    # ---------- إسكات التواقيع ----------
+    @staticmethod
+    def _active_mute(now=None):
+        return signature_mutes.c.cancelled_by.is_(None), signature_mutes.c.expires_ts > (now or time.time())
+
+    def mute_signature(self, entity, signature, by, days):
+        """يرجع رقم الإسكات. إذا موجود وشغّال: نمدد مدته بدل ما نكرره."""
+        now = time.time()
+        same = (signature_mutes.c.entity == entity, signature_mutes.c.signature == signature, *self._active_mute(now))
+        with self.engine.begin() as c:
+            row = c.execute(select(signature_mutes.c.id).where(*same)).first()
+            if row:
+                c.execute(update(signature_mutes).where(signature_mutes.c.id == row.id).values(
+                    expires_ts=now + days * 86400, created_by=by))
+                return row.id
+            return c.execute(insert(signature_mutes).values(
+                entity=entity, signature=signature, created_by=by, created_ts=now, expires_ts=now + days * 86400,
+                hits=0)).inserted_primary_key[0]
+
+    def muted_signatures(self):
+        """{(الجهاز، التوقيع)} الشغّالة هسه."""
+        with self.engine.connect() as c:
+            return {(r.entity, r.signature) for r in c.execute(
+                select(signature_mutes.c.entity, signature_mutes.c.signature).where(*self._active_mute())).all()}
+
+    def count_muted(self, entity, signature, hits):
+        with self.engine.begin() as c:
+            c.execute(update(signature_mutes).where(
+                signature_mutes.c.entity == entity, signature_mutes.c.signature == signature, *self._active_mute())
+                .values(hits=signature_mutes.c.hits + hits, last_hit_ts=time.time()))
+
+    def list_mutes(self):
+        with self.engine.connect() as c:
+            return [dict(r._mapping) for r in c.execute(select(signature_mutes).where(*self._active_mute())
+                                                        .order_by(desc(signature_mutes.c.id))).all()]
+
+    def cancel_mute(self, mute_id, by):
+        with self.engine.begin() as c:
+            row = c.execute(select(signature_mutes).where(signature_mutes.c.id == mute_id, *self._active_mute())).first()
+            if row:  # كل النسخ الشغّالة لنفس الجهاز والقاعدة (طلبين سوا ممكن يسوون سطرين)
+                c.execute(update(signature_mutes).where(
+                    signature_mutes.c.entity == row.entity, signature_mutes.c.signature == row.signature,
+                    *self._active_mute()).values(cancelled_by=by))
+        return dict(row._mapping) if row else None
 
     # ---------- طلبات الموافقة (أربع عيون) ----------
     def propose_label(self, kind, alert_id, payload, proposed_by, auto_check):

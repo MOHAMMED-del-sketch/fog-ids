@@ -3,6 +3,7 @@ import json
 import os
 import threading
 import time
+from collections import Counter
 from fastapi import Depends, FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
@@ -280,6 +281,7 @@ def analyze_connections(connections):
     baseline = BASELINE["model"]
     anomaly = baseline.anomaly_scores(df) if baseline is not None else [None] * len(df)
     store = storage.get_store()
+    muted = store.muted_signatures()
     # اسم الموقع لكل اتصال ممكن يطلع إنذار، باستعلام واحد للدفعة (من dns.log/ssl.log عبر /sites/batch)
     # + الاتصالات اللي ما انرد عليها: مراقب السلوك ما يحسب عنوان سأل الجهاز DNS عن اسمه كهدف فحص
     suspect = [i for i, c in enumerate(connections) if c.get("dst_ip") and (
@@ -304,7 +306,7 @@ def analyze_connections(connections):
                                       conn["dst_pkts"] > 0, named=named,
                                       known=named and site_risk.first_party(resolved["domain"]))
         intel = INTEL.match_ip(conn.get("src_ip"), conn.get("dst_ip"))
-        signature = SIGNATURES.match(conn.get("src_ip"), conn.get("dst_ip"), conn.get("ts"))
+        signature = SIGNATURES.match(conn.get("src_ip"), conn.get("dst_ip"), conn.get("ts"), muted)
         anomalous = None if anomaly[i] is None else bool(anomaly[i] >= baseline.threshold)
         severity = network_baseline.fuse(ml_attack, anomalous, behavior, intel, signature)
         confirmed = bool(behavior or intel or signature)
@@ -407,9 +409,13 @@ class SignatureBatch(BaseModel):
 def signatures_batch(data: SignatureBatch, user=Depends(require("analyst"))):
     """لجامع Suricata: كل إنذار ينسجل بحادثة الشبكة مال الجهاز، وعنوانه يصير دليل للاتصالات اللي بعده."""
     store = storage.get_store()
-    recorded, results = 0, []
+    recorded, results, muted, silenced = 0, [], store.muted_signatures(), Counter()
     for a in data.alerts:
         alert = a.model_dump()
+        # الأدمن سكّت هذي القاعدة لهذا الجهاز: لا إنذار ولا دليل على باقي اتصالاته، بس نعدّها
+        if (alert["src_ip"], alert["signature"]) in muted:
+            silenced[(alert["src_ip"], alert["signature"])] += 1
+            continue
         severity = signatures.SEVERITY[alert["severity"]]
         SIGNATURES.remember(alert)
         METRICS.inc("fog_signature_alerts_total", {"severity": severity})
@@ -421,7 +427,9 @@ def signatures_batch(data: SignatureBatch, user=Depends(require("analyst"))):
             "signature": alert["signature"], "signature_id": alert["signature_id"], "category": alert["category"],
             "engine": "suricata"}, ts=alert["ts"]))
         recorded += 1
-    return {"count": len(data.alerts), "recorded": recorded, "results": results}
+    for (entity, signature), hits in silenced.items():
+        store.count_muted(entity, signature, hits)
+    return {"count": len(data.alerts), "recorded": recorded, "muted": sum(silenced.values()), "results": results}
 
 
 # ========== المواقع اللي تفتحها الأجهزة (site_risk.py) ==========

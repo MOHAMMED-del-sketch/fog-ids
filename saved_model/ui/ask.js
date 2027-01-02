@@ -9,9 +9,9 @@ class AskQueue {
 
   static key(a) {
     const d = a.detail || {}, s = d.signature;
-    // إنذار مرتبط بتوقيع: السؤال الحقيقي عن التوقيع نفسه، مو عن كل موقع اتصل بيه الجهاز بعده
-    const reason = s && typeof s === "object" ? s.signature : a.kind === "signature_match" ? "" : a.domain || d.dst_ip || d.path || "";
-    return [a.source, a.entity, a.kind, reason].join("|");
+    // التوقيع والاتصالات المرتبطة بيه = سؤال واحد: الحكم على التوقيع نفسه، مو على كل موقع اتصل بيه الجهاز بعده
+    if (s) return [a.source, s.ip || a.entity, "signature", s.signature || s].join("|");
+    return [a.source, a.entity, a.kind, a.domain || d.dst_ip || d.path || ""].join("|");
   }
 
   add(alerts, now) {
@@ -41,6 +41,22 @@ class AskQueue {
     for (const [k, until] of this.quiet) if (until <= now) this.quiet.delete(k);
     this.quiet.set(key, now + ASK_QUIET_MS);
   }
+}
+
+// "كاذب" على توقيع Suricata: نسكت القاعدة لهذا الجهاز. يرجع جملة للمستخدم، او "" إذا الإنذار مو من توقيع
+async function muteSignature(a) {
+  if (a.source !== "network" || !(a.detail && a.detail.signature)) return "";
+  if (!me || me.role !== "admin" || !me.mfa) return "القاعدة ما انسكتت: الإسكات يحتاج admin داخل بكود MFA";
+  const mute = (confirm) => api("/mutes", { alert_id: a.id, confirm });
+  let r;
+  try { r = await mute(false); } catch (e) {
+    if (!e.message.startsWith("dangerous rule")) return "القاعدة ما انسكتت: " + e.message;
+    const s = a.detail.signature;
+    if (!confirm(`هذي قاعدة خطيرة:\n${s.signature || s}\n\nإذا سكّتّها، النظام ما ينبهك عنها لهذا الجهاز حتى لو صار هجوم حقيقي. متأكد إنها كاذبة؟`))
+      return "القاعدة ما انسكتت، وراح تبقى تنبهك";
+    try { r = await mute(true); } catch (e2) { return "القاعدة ما انسكتت: " + e2.message; }
+  }
+  return `القاعدة انسكتت للجهاز ${r.entity} لمدة ${r.days} يوم (تلغيها من تبويب "المسكتة")`;
 }
 
 const AskPanel = (() => {
@@ -110,7 +126,8 @@ const AskPanel = (() => {
     try {
       if (label) {
         const r = await api("/alerts/feedback/batch", { alert_ids: ids, label });
-        say(`انحفظ جوابك على ${r.count} إنذار` + (r.status === "pending_review" ? `، وعينة وحدة راحت للمراجعة (#${r.label_id})` : ""));
+        const muted = label === "false_positive" ? await muteSignature(group.alert) : "";
+        say(`انحفظ جوابك على ${r.count} إنذار` + (muted ? `. ${muted}` : "") + (r.status === "pending_review" ? `، وعينة وحدة راحت للمراجعة (#${r.label_id})` : ""));
       }
       queue.done(key, ids, Date.now()); shown = null;
     } catch (e) { say("ما انحفظ الجواب: " + e.message, true); buttons.forEach(b => b.disabled = false); }

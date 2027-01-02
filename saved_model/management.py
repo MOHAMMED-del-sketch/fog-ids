@@ -18,11 +18,13 @@ import os
 import fog_crypto
 import notifier
 import security
+import signatures
 import storage
 from security import require
 
 router = APIRouter()
 SINGLE_ADMIN_MODE = os.getenv("FOG_SINGLE_ADMIN_MODE", "") == "1"
+MUTE_DAYS = float(os.getenv("FOG_MUTE_DAYS", "30"))  # مدة إسكات قاعدة Suricata لجهاز واحد
 TIMELOCK_HOURS = float(os.getenv("FOG_TIMELOCK_HOURS", "24"))
 # api.py و phishing_api.py يسجلون هنا الفحص الآلي وتطبيق الموافقة لكل نوع، حتى ما يصير import دائري
 AUTO_CHECKS = {}  # kind -> fn(payload) -> {"block": bool, "reasons": [...]}
@@ -35,6 +37,11 @@ class Feedback(BaseModel):
 
 class BatchFeedback(Feedback):
     alert_ids: list[int] = Field(min_length=1, max_length=500)
+
+
+class Mute(BaseModel):
+    alert_id: int
+    confirm: bool = False  # لازم للقواعد الخطيرة (برامج خبيثة، استغلال ثغرات)
 
 
 class Review(BaseModel):
@@ -238,13 +245,54 @@ def alert_feedback_batch(data: BatchFeedback, user=Depends(require("analyst"))):
 def _propose_feedback(alert, label, user):
     """يقترح عينة تدريب إذا الإنذار بيه بيانات تصلح، وإلا الجواب ينحفظ بس."""
     alert_id, detail = alert["id"], alert["detail"] or {}
-    if alert["source"] == "network" and label == "false_positive" and detail.get("connection"):
+    if alert["source"] == "network" and label == "false_positive" and detail.get("connection") \
+            and not detail.get("signature"):  # "كاذب" هنا حكم على التوقيع (ينسكت بـ /mutes)، مو عينة تدريب للموديل
         return propose("network_false_positive", alert_id, {"connection": detail["connection"]}, user)
     if alert["source"] == "phishing" and detail.get("body") is not None:
         return propose("phishing_label", alert_id, {
             "subject": detail.get("subject", ""), "body": detail["body"],
             "label": "legit" if label == "false_positive" else "phishing"}, user)
     return {"status": "recorded", "note": "this feedback does not change any training data"}
+
+
+# ========== إسكات قواعد Suricata ==========
+# admin وبـ MFA: الإسكات يعمي الكشف عن قاعدة، ومفتاح الجامع نفسه analyst فما لازم يقدر يسويه
+@router.get("/mutes")
+def list_mutes(user=Depends(require("analyst"))):
+    return storage.get_store().list_mutes()
+
+
+@router.post("/mutes")
+def mute_signature(data: Mute, user=Depends(require("admin"))):
+    """يسكت توقيع الإنذار لنفس الجهاز بس. الجهاز والتوقيع يجون من الإنذار المحفوظ، مو من الطلب."""
+    store = storage.get_store()
+    alert = store.get_alert(data.alert_id)
+    if alert is None:
+        raise HTTPException(404, "alert not found")
+    found = (alert["detail"] or {}).get("signature")
+    if alert["source"] != "network" or not found:
+        raise HTTPException(400, "only Suricata signature alerts can be muted")
+    if isinstance(found, dict):  # اتصال انعلّم بسبب توقيع قريب
+        entity, signature, severity = found["ip"], found["signature"], found["severity"]
+    else:
+        entity, signature, severity = alert["entity"], found, alert["severity"]
+    dangerous = signatures.dangerous_to_mute(signature, severity)
+    if dangerous and not data.confirm:
+        raise HTTPException(409, "dangerous rule: send {\"confirm\": true} only if you are sure this is a false alarm")
+    mute_id = store.mute_signature(entity, signature, user["name"], MUTE_DAYS)
+    notifier.notify("signature_muted", f"{user['name']} muted '{signature}' for {entity} for {MUTE_DAYS:g} days",
+                    {"mute_id": mute_id, "entity": entity, "signature": signature, "dangerous": dangerous}, user["name"])
+    return {"mute_id": mute_id, "entity": entity, "signature": signature, "days": MUTE_DAYS}
+
+
+@router.post("/mutes/{mute_id}/cancel")
+def cancel_mute(mute_id: int, user=Depends(require("admin"))):
+    row = storage.get_store().cancel_mute(mute_id, user["name"])
+    if row is None:
+        raise HTTPException(404, "no active mute with this id")
+    notifier.notify("signature_unmuted", f"{user['name']} unmuted '{row['signature']}' for {row['entity']}",
+                    {"mute_id": mute_id}, user["name"])
+    return {"mute_id": mute_id, "cancelled": True}
 
 
 # ========== المراجعة (الأربع عيون) ==========

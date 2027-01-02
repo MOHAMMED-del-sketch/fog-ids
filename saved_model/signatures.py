@@ -31,6 +31,14 @@ def informational(signature):
     return str(signature).upper().startswith(INFORMATIONAL)
 
 
+# أنواع قواعد تنسكت بضغطة وحدة. أي نوع ثاني (برامج خبيثة، استغلال ثغرات، او نوع ما نعرفه) يحتاج تأكيد ثاني
+MUTE_WITHOUT_CONFIRM = INFORMATIONAL + ("ET USER_AGENTS", "ET DNS", "ET REMOTE_ACCESS", "ET CHAT", "ET GAMES", "ET P2P")
+
+
+def dangerous_to_mute(signature, severity):
+    return severity == "high" or not str(signature).upper().startswith(MUTE_WITHOUT_CONFIRM)
+
+
 def _epoch(value):
     """Suricata يكتب 2026-11-29T10:15:02.123456+0300. نرجع ثواني epoch، او None لو الصيغة غريبة."""
     if isinstance(value, (int, float)):
@@ -118,11 +126,13 @@ class SignatureEvidence:
         if alert["severity"] <= 2 and not informational(alert["signature"]):
             self.state.add(alert["src_ip"], alert["ts"] or time.time(), alert["signature"], alert["severity"])
 
-    def match(self, src_ip, dst_ip, ts=None):
+    def match(self, src_ip, dst_ip, ts=None, muted=()):
         """توقيع حديث على المصدر (او الهدف: جهاز داخلي انضرب بـ exploit ورد على المهاجم)."""
         now = ts if ts is not None else time.time()
         for role, ip in (("source", src_ip), ("destination", dst_ip)):
             hit = self.state.get(ip) if ip else None
+            if hit and (ip, hit[1]) in muted:  # انسكت بعد ما انحفظ كدليل
+                continue
             # بالاتجاهين: Zeek يكتب وقت بداية الاتصال، و Suricata وقت الحزمة الخبيثة، فالاتصال ممكن يسبق الإنذار
             if hit and abs(now - hit[0]) <= WINDOW_SECONDS:
                 return {"ip": ip, "role": role, "signature": hit[1], "severity": SEVERITY[hit[2]],

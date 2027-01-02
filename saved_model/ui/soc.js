@@ -56,8 +56,8 @@ let tab = "incidents";
 document.querySelectorAll("[data-tab]").forEach(b => b.onclick = () => {
   tab = b.dataset.tab;
   document.querySelectorAll("[data-tab]").forEach(x => x.classList.toggle("on", x === b));
-  ["incidents","sites","labels","baseline","audit"].forEach(t => $("tab-" + t).classList.toggle("hidden", t !== tab));
-  ({ incidents: loadIncidents, sites: loadSites, labels: loadLabels, baseline: loadBaseline, audit: loadAudit })[tab]();
+  ["incidents","sites","labels","mutes","baseline","audit"].forEach(t => $("tab-" + t).classList.toggle("hidden", t !== tab));
+  ({ incidents: loadIncidents, sites: loadSites, labels: loadLabels, mutes: loadMutes, baseline: loadBaseline, audit: loadAudit })[tab]();
 });
 // شاشة عرض تبقى مفتوحة: كل ثانية نسأل /changes (رقمين بس)، ونعيد التحميل بس لما يجي إنذار او موقع جديد.
 // وكل 30 ثانية تحميل كامل (تغيير حالة حادثة من شاشة ثانية). ما نحدّث والمستخدم فاتح قائمة، حتى ما تنسد بيده
@@ -172,7 +172,8 @@ async function showIncident(inc) {
     for (const [lab, text, cls] of [["true_positive","هجوم حقيقي","ok"],["false_positive","إنذار كاذب","bad"]]) {
       const b = el("button", text, cls);
       b.onclick = async () => { try { const r = await api(`/alerts/${a.id}/feedback`, { label: lab });
-        say(r.status === "pending_review" ? `انرسل للمراجعة (#${r.label_id})` + (r.auto_check.block ? " ⚠ الفحص الآلي رفضه: " + r.auto_check.reasons.join("، ") : "") : "انحفظ");
+        const muted = lab === "false_positive" ? await muteSignature(a) : "";
+        say(muted ? `انحفظ. ${muted}` : r.status === "pending_review" ? `انرسل للمراجعة (#${r.label_id})` + (r.auto_check.block ? " ⚠ الفحص الآلي رفضه: " + r.auto_check.reasons.join("، ") : "") : "انحفظ");
         showIncident(inc); } catch (e) { say(e.message, true); } };
       row.append(b);
     }
@@ -211,6 +212,20 @@ async function loadLabels() {
     act.append(row);
     const tr = el("tr");
     tr.append(el("td", l.id), el("td", l.kind), el("td", l.proposed_by), check, content, act);
+    body.append(tr);
+  }
+}
+
+async function loadMutes() {
+  const body = $("mutes"); body.replaceChildren();
+  let rows; try { rows = await api("/mutes"); } catch (e) { return say(e.message, true); }
+  if (!rows.length) { const tr = el("tr"); const td = el("td", "ماكو قواعد مسكتة", "muted"); td.colSpan = 6; tr.append(td); body.append(tr); }
+  for (const m of rows) {
+    const b = el("button", "إلغاء الإسكات"), act = el("td"), tr = el("tr");
+    b.onclick = async () => { try { await api(`/mutes/${m.id}/cancel`, {}); say("القاعدة رجعت تنبّه"); loadMutes(); } catch (e) { say(e.message, true); } };
+    act.append(b);
+    tr.append(el("td", m.entity), el("td", m.signature, "domain"), el("td", m.created_by), el("td", time(m.expires_ts)),
+      el("td", m.hits + (m.last_hit_ts ? ` (آخرها ${time(m.last_hit_ts)})` : "")), act);
     body.append(tr);
   }
 }

@@ -26,6 +26,7 @@
       <button data-tab="incidents" class="on">الحوادث</button>
       <button data-tab="sites">المواقع</button>
       <button data-tab="labels">بانتظار الموافقة</button>
+      <button data-tab="mutes">المسكتة</button>
       <button data-tab="baseline">خط الأساس</button>
       <button data-tab="audit">التدقيق</button>
     </div>
@@ -65,6 +66,11 @@
       <p class="muted">أي تصنيف يدخل التدريب يحتاج موافقة شخص ثاني (أربع عيون). الفحص الآلي يرفض العينات اللي تشبه هجوم معروف.</p>
       <table><thead><tr><th>#</th><th>النوع</th><th>اقترحه</th><th>الفحص الآلي</th><th>المحتوى</th><th></th></tr></thead>
         <tbody id="labels"></tbody></table>
+    </section>
+    <section id="tab-mutes" class="hidden">
+      <p class="muted">قواعد Suricata اللي كلت عنها "إنذار كاذب". كل وحدة ساكتة لجهاز واحد ولمدة محدودة. إذا عدد المسكت زاد فجأة، الغِ الإسكات وافحص الجهاز.</p>
+      <table><thead><tr><th>الجهاز</th><th>القاعدة</th><th>سكّتها</th><th>ترجع بـ</th><th>إنذارات انسكتت</th><th></th></tr></thead>
+        <tbody id="mutes"></tbody></table>
     </section>
     <section id="tab-baseline" class="hidden"><pre id="baseline"></pre></section>
     <section id="tab-audit" class="hidden">
